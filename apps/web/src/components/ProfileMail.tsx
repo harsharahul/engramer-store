@@ -88,20 +88,16 @@ function ConnectForm(props: { connect: (draft: Mailbox, secret: string) => Promi
         Mail from a connected mailbox is fetched by this Mac and kept in your vault, where its dates and bookings
         join the Timeline. The mailbox itself is only read: nothing in it is changed.
       </div>
-      <div className="tw:mt-3 tw:flex tw:flex-wrap tw:gap-4" role="radiogroup" aria-label="Mail provider">
-        {PROVIDERS.map((provider) => (
-          <label key={provider.kind} className="tw:flex tw:items-center tw:gap-1.5">
-            <input
-              type="radio"
-              name="mail-kind"
-              value={provider.kind}
-              checked={kind === provider.kind}
-              onChange={() => setKind(provider.kind)}
-            />
-            {provider.name}
-          </label>
-        ))}
-      </div>
+      <label className="field">
+        <span>Provider</span>
+        <select name="mail-kind" value={kind} onChange={(event) => setKind(event.target.value as MailboxKind)}>
+          {PROVIDERS.map((provider) => (
+            <option key={provider.kind} value={provider.kind}>
+              {provider.name}
+            </option>
+          ))}
+        </select>
+      </label>
       <label className="field">
         <span>Email address</span>
         <input

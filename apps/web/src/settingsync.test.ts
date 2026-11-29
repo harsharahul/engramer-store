@@ -19,6 +19,7 @@ vi.mock("./api", () => ({
 
 import {
   applySettings,
+  forgetSettings,
   pullSettings,
   pushSettings,
   settingsEvents,
@@ -243,6 +244,37 @@ describe("pull and push", () => {
     expect(snapshotSettings(account).mail).toEqual(loadMail(account));
     expect(snapshotSettings().mail).toBeUndefined();
     expect(snapshotSettings("nobody@example.com").mail).toBeUndefined();
+  });
+
+  it("brings the account's mailbox and decisions back after a sign-out on this device, and never sends a device without them up", async () => {
+    const { gmailPreset, connectMail, clearMail, loadMail } = await import("./mail/mailbox");
+    const { clearDecisions, decide, decided } = await import("./decisions");
+    const key = generateKey();
+    connectMail(account, gmailPreset("sam@example.com", 1_000), 1_000);
+    decide(account, "dismissedInsights", ["notice-1"]);
+    // This device sends its settings up, and so knows that it has read them.
+    await pushSettings(account, key);
+    const held = loadMail(account);
+    expect(held?.mailbox).toBeDefined();
+    // The sign-out drops this device's copies, as the store does.
+    clearDecisions(account);
+    clearMail(account);
+    forgetSettings(account);
+    // Signed in again: the account's settings are read again in full.
+    await pullSettings(account, key);
+    expect(loadMail(account)).toEqual(held);
+    expect([...decided(account, "dismissedInsights")]).toEqual(["notice-1"]);
+    expect(rig.puts).toHaveLength(1);
+  });
+
+  it("the store forgets what it read wherever it drops the device's copies", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { fileURLToPath } = await import("node:url");
+    const source = readFileSync(fileURLToPath(new URL("./store.ts", import.meta.url)), "utf8");
+    const dropped = source.match(/clearMail\(account\);/g) ?? [];
+    const forgotten = source.match(/clearMail\(account\);\s*forgetSettings\(account\);/g) ?? [];
+    expect(dropped.length).toBeGreaterThan(0);
+    expect(forgotten.length).toBe(dropped.length);
   });
 
   it("takes a mailbox another device connected, with nothing to send back", async () => {

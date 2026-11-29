@@ -52,12 +52,16 @@ and the run's certificate is not in it. To point the app at this mailbox,
 trust that one certificate for the time of the check:
 
 ```sh
-security add-trusted-cert -r trustAsRoot -p ssl \
+security add-trusted-cert -r trustRoot -p ssl \
   -k ~/Library/Keychains/login.keychain-db tools/mailbox/.run/cert.pem
 ```
 
-It is named "Engram mailbox check", it is good for `localhost` only, and it
-is not a certificate authority, so it cannot vouch for any other server.
+The certificate signs itself, so it is trusted as a root (`trustRoot`;
+macOS refuses `trustAsRoot` for a self-signed certificate). It is named
+"Engram mailbox check", it is good for `localhost` only, and it is not a
+certificate authority, so it cannot vouch for any other server. To check:
+`security verify-cert -c tools/mailbox/.run/cert.pem -p ssl -n localhost -L -v`
+shows `TrustResultValue = 1` for `localhost` and `5` for any other name.
 Remove it when the check is done, before `stop.sh` deletes the file:
 
 ```sh
