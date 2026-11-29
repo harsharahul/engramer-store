@@ -5,7 +5,7 @@
 | Platform | Status |
 |---|---|
 | Web | Full client at your server's URL |
-| Mac app | Tauri 2 shell around the hosted client, shipped as a notarized DMG. Adds a Finder drive (the vault under Locations, beside iCloud Drive), watch folders, Touch ID unlock, share links from Finder's context menu, and a menu-bar tray |
+| Mac app | Tauri 2 shell around the hosted client, shipped as a notarized DMG. Adds a Finder drive (the vault under Locations, beside iCloud Drive), watch folders, a connected mailbox that is fetched by itself, Touch ID unlock, share links from Finder's context menu, and a menu-bar tray |
 | iPhone app | Native app (TestFlight). Adds the vault as a drive in the Files app and every app's file picker, saving into the vault from any share sheet, automatic photo backup, Face ID unlock, and a native photo picker that keeps HEIC/HEVC originals |
 | iPhone / iPad without the app | Installable web app (PWA): Share, then "Add to Home Screen". Opens standalone with its own icon; on iOS 26 home-screen sites open as apps by default |
 | Mac without the app | Installable web app: Safari File menu, "Add to Dock", or Chrome "Install Engram Store" |

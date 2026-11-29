@@ -158,6 +158,7 @@ More: [docs/intelligence.md](docs/intelligence.md), with the measured accuracy o
 ### Mail
 
 - **Mail import.** Saved messages (`.eml`) and mailbox exports (`.mbox`, including Google Takeout and Apple Mail exports) import from the New menu, the command palette or a drop. Each message becomes an email record and each real attachment a file, linked both ways; tracking pixels are dropped. Importing the same file again adds only what is new.
+- **A connected mailbox.** The Mac app fetches Gmail, iCloud or any IMAP mailbox by itself with an app password: new mail as it arrives, and the last 12 months of history. The mailbox is only read, the password stays in the Mac's Keychain, and the server sees neither the mail nor the password. Other devices show the mail the Mac fetched.
 - **A safe email viewer.** Sender, recipients, date and attachments, with the body in a sandboxed frame that runs no script. Remote images stay off until you ask, links show their real address, and "Save as PDF" keeps a plain copy.
 - **Mail feeds the Timeline.** Bookings, bills, deliveries and invites are read exactly from the data the sender included. On the Mac and iPhone apps the on-device model reads the rest, newest first.
 - **Mail in search.** `type:email`, `from:`, `to:` and `has:attachment` filter results, which show the sender, the date and attachment chips.

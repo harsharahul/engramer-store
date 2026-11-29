@@ -152,8 +152,15 @@ A plan for a new capability answers these before any code is written:
    reachability defect to fix first (section 4).
 5. Which established products place the same thing where, cited.
 
-Two examples of the rules at work:
+Three examples of the rules at work:
 
+- **A connected mailbox.** Fetching is background work, so it has an
+  Activity job with its count and Stop, and its place in Profile: the
+  Mail section connects and disconnects the mailbox, says in one sentence
+  what the fetch is doing, and names what could not be fetched. It makes
+  no surface of its own for the mail: a fetched email is a file like an
+  imported one, found in Mail, in search and on the Timeline. A device
+  that cannot fetch says who does, in the same section.
 - **Dates read from documents.** The reading is background work, so it
   has an Activity job, a Profile switch, and a Profile count. A date is a
   decision, so it appears in the heads-up strip with confirm and dismiss,
