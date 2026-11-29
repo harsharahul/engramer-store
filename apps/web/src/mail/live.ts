@@ -15,7 +15,8 @@
  *
  * Everything here works through ports, so a test hands in a mailbox, a
  * library and a clock of its own. The password is not among them: it is
- * typed once, goes to the shell's keeping, and no session ever holds it.
+ * typed once, goes to the shell's keeping and, sealed, to the account's;
+ * no session ever holds it.
  */
 
 import { NativeMailError, type MailFolder, type MailListed } from "../native";
@@ -754,19 +755,35 @@ export interface MailShell extends Omit<MailNative, "secretStore" | "secretDelet
 /**
  * How connecting a mailbox ended. Where it failed, `state` says what the
  * mail server or the shell said; `record` says that the account's settings
- * did not take the mailbox (a record a newer version of the app wrote).
+ * did not take the mailbox (a record a newer version of the app wrote);
+ * `account` says that the account did not take the password (`state` says
+ * why: the server could not be reached, or is too old).
  */
-export type ConnectSaid = { ok: true; mailbox: Mailbox } | { ok: false; state: MailState; record?: boolean };
+export type ConnectSaid =
+  | { ok: true; mailbox: Mailbox }
+  | { ok: false; state: MailState; record?: boolean; account?: true };
+
+/** The account did not take the password. */
+class NotShared extends Error {
+  constructor(readonly old: boolean) {
+    super("the account did not take the password");
+    this.name = "NotShared";
+  }
+}
 
 /**
  * Connects a mailbox: the password goes to the shell's keeping, the login
- * is checked, and only then the mailbox is kept in the account's settings
- * and watched. A refused login keeps nothing.
+ * is checked, the password goes to the account, and only then the mailbox
+ * is kept in the account's settings and watched. So no device sees a
+ * mailbox whose password the account does not hold. A refused login, or
+ * an account that did not take the password, keeps nothing.
  */
 export async function connectMailbox(
   deps: {
     native: MailNative;
     keep(mailbox: Mailbox): void;
+    /** Puts the password, sealed, on the account. */
+    share(mailbox: Mailbox, secret: string): Promise<void>;
     now?: () => number;
     /**
      * The mailbox is connected already and its password is typed again:
@@ -798,6 +815,11 @@ export async function connectMailbox(
       mailbox = { ...mailbox, user: mailbox.address };
       await native.open(mailbox);
     }
+    try {
+      await deps.share(mailbox, secret);
+    } catch (caught) {
+      throw new NotShared(caught instanceof OldServer);
+    }
     // A record the settings do not take is not connected either.
     deps.keep(mailbox);
   } catch (caught) {
@@ -809,6 +831,10 @@ export async function connectMailbox(
     }
     if (caught instanceof NativeMailError) {
       return { ok: false, state: stateOf(caught, (deps.now ?? Date.now)()) };
+    }
+    if (caught instanceof NotShared) {
+      const state: MailState = caught.old ? { kind: "refused", reason: "old-server" } : { kind: "waiting", reason: "offline" };
+      return { ok: false, state, account: true };
     }
     // The account's settings did not take the record.
     return { ok: false, state: { kind: "off" }, record: true };
@@ -834,18 +860,42 @@ export async function endMailbox(
   await released;
 }
 
+/** What the shell answers when the password it keeps is missing or refused. */
+export type PasswordTrouble = "no-secret" | "login" | "app-password";
+const PASSWORD_TROUBLE: readonly string[] = ["no-secret", "login", "app-password"] satisfies PasswordTrouble[];
+
 /**
  * The shell's connection to the account's mailbox as a session's
  * transport. The connection is kept between sessions and opened again when
  * it was lost, closed, or stood too long to be trusted; the wait for new
  * mail starts with it.
+ *
+ * Where the shell has no usable password, `recover` may put the account's
+ * in its keeping; the connection is then opened once more, and only once.
  */
 export function shellTransport(deps: {
   shell: MailShell;
   mailbox(): Mailbox | undefined;
   now(): number;
+  /** True when it put a password in the shell's keeping. */
+  recover?(mailbox: Mailbox, code: PasswordTrouble): Promise<boolean>;
 }): MailTransport {
-  const { shell, mailbox, now } = deps;
+  const { shell, mailbox, now, recover } = deps;
+  const openOnce = async (held: Mailbox): Promise<MailFolder> => {
+    try {
+      return await shell.open(held);
+    } catch (caught) {
+      if (
+        recover &&
+        caught instanceof NativeMailError &&
+        PASSWORD_TROUBLE.includes(caught.code) &&
+        (await recover(held, caught.code as PasswordTrouble))
+      ) {
+        return shell.open(held);
+      }
+      throw caught;
+    }
+  };
   let opened: { id: string; where: string; folder: MailFolder; at: number } | undefined;
   const where = (held: Mailbox) => `${held.host}:${held.port}:${held.user}`;
   const closed = () => new NativeMailError("closed", "no mailbox is open");
@@ -874,7 +924,7 @@ export function shellTransport(deps: {
         return opened.folder;
       }
       opened = undefined;
-      const folder = await shell.open(held);
+      const folder = await openOnce(held);
       opened = { id: held.id, where: where(held), folder, at: now() };
       // Opening replaced the connection, and with it the wait that was on it.
       await shell.watch(held.id).catch(() => {});

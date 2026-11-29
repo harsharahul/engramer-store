@@ -48,6 +48,13 @@ describe("stateSentence", () => {
     expect(failed({ kind: "off" }, true)).toBe(
       "The mailbox could not be kept in the account's settings. Update the app on this Mac, then try again.",
     );
+    // The account could not take the password.
+    expect(connectSentence({ state: { kind: "waiting", reason: "offline" }, account: true })).toBe(
+      "The vault's server could not be reached. Try again.",
+    );
+    expect(connectSentence({ state: { kind: "refused", reason: "old-server" }, account: true })).toBe(
+      "The vault's server is too old to fetch mail safely. Update the server, then fetch again.",
+    );
     for (const sentence of [failed({ kind: "refused", reason: "unreachable" }), failed({ kind: "waiting", reason: "offline" })]) {
       expect(sentence).not.toMatch(/by itself|tries again/);
     }
@@ -89,7 +96,7 @@ describe("stateSentence", () => {
       "Gmail refused this password. Use an app password, not the password of the Google account.",
     );
     expect(refusal("no-secret")).toBe(
-      "This Mac does not keep the password for this mailbox. Type it to fetch mail here.",
+      "The account holds no password for this mailbox. Type it once, and your Macs fetch with it.",
     );
     expect(refusal("tls")).toBe(
       "This server's certificate could not be checked. No mail is fetched over a connection that is not safe.",

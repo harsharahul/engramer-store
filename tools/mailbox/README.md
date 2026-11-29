@@ -82,7 +82,10 @@ Then, in Profile, under Mail:
 4. The Timeline shows the fixture's trip.
 5. Lock the app during a fetch, and unlock it: the fetch goes on from where
    it stopped.
-6. Disconnect: the mail stays, and the password is gone from the Keychain
-   (item `com.harsharahul.engramstore.mail`).
-7. Connect again with a wrong password: Profile says that the server
+6. Sign out and sign in again: the fetch goes on, and nothing asks for the
+   password (the account keeps it sealed; the Keychain had lost its copy).
+7. Disconnect: the mail stays, the password is gone from the Keychain
+   (item `com.harsharahul.engramstore.mail`), and the account holds no
+   password any more (`GET /api/secrets` lists no `mail-` item).
+8. Connect again with a wrong password: Profile says that the server
    refused it, once, and nothing is tried again by itself.

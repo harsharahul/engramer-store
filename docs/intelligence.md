@@ -169,12 +169,18 @@ own port, 993 by default).
 - **The mailbox is only read.** The app opens folders read-only and fetches
   without marking anything read. It cannot send, move, flag or delete.
 - **On the device.** The Mac fetches the mail, encrypts it there and uploads
-  ciphertext. The vault's server never sees a message and never sees the
-  mailbox's password.
-- **The password.** It is kept in the Keychain of the Mac it was typed on,
-  together with the mail server it was typed for, and is sent to no other
-  server. It is not synced to other devices. Signing out, removing the vault
-  and disconnecting the mailbox delete it. An app password opens the whole
+  ciphertext. The vault's server never sees a message, and holds the
+  mailbox's password only sealed.
+- **The password.** It is typed once. The Mac seals it with the account's
+  key, together with the mail server it was typed for, and the account
+  keeps it as an item of its own beside the settings: the vault's server
+  stores it and cannot read it. A Mac that fetches mail keeps a copy in its
+  Keychain and takes the account's when it has none, or when the mail
+  server refuses its copy and the account holds a newer one; so signing in
+  again, or a second Mac, asks for nothing. The password is sent to no
+  other mail server. Signing out and removing the vault delete the Mac's
+  copy; disconnecting the mailbox deletes the password from the account
+  and from every device. An app password opens the whole
   mailbox and can also send mail for it: revoke one at any time where it was
   made (Google Account, Security, App passwords; Apple Account, Sign-In and
   Security, App-Specific Passwords).

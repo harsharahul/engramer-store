@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { NativeMailError, type MailFolder, type MailListed } from "../native";
 import type { ImportReport, Ingested, MailIngest } from "./importer";
+import { OldServer } from "./lease";
 import type { MailState } from "./live";
 import {
   clearMail,
@@ -12,6 +13,7 @@ import {
   saveProgress,
   type Mailbox,
 } from "./mailbox";
+import { cachedStamp, noteCached } from "./secret";
 import { wireMail } from "./wire";
 
 const NOW = 1_784_256_265_000;
@@ -105,6 +107,48 @@ function rig() {
       };
     },
   };
+  /** What the account keeps of its mailboxes' passwords, as the server holds them. */
+  const account = {
+    items: new Map<string, { secret: string; updatedAt: number }>(),
+    calls: [] as string[],
+    stamp: 100,
+    failRead: undefined as Error | undefined,
+    failWrite: undefined as Error | undefined,
+    /** What was true when the password went to the account. */
+    atWrite: undefined as { record: string | undefined; opened: boolean; kept: boolean } | undefined,
+  };
+  const secrets = {
+    async read(mailbox: Mailbox) {
+      account.calls.push(`read ${mailbox.id}`);
+      if (account.failRead) {
+        throw account.failRead;
+      }
+      const item = account.items.get(mailbox.id);
+      return item ? { ...item } : undefined;
+    },
+    async write(mailbox: Mailbox, secret: string) {
+      account.calls.push(`write ${mailbox.id}`);
+      account.atWrite = {
+        record: mailboxOf(loadMail(ACCOUNT))?.id,
+        opened: shell.open_.has(mailbox.id),
+        kept: shell.kept.get(mailbox.id) === secret,
+      };
+      if (account.failWrite) {
+        throw account.failWrite;
+      }
+      account.stamp++;
+      account.items.set(mailbox.id, { secret, updatedAt: account.stamp });
+      return account.stamp;
+    },
+    async remove(id: string) {
+      account.calls.push(`remove ${id}`);
+      account.items.delete(id);
+    },
+    async ids() {
+      account.calls.push("ids");
+      return [...account.items.keys()];
+    },
+  };
   const state = {
     account: ACCOUNT as string | undefined,
     told: [] as MailState[],
@@ -117,6 +161,7 @@ function rig() {
   };
   const wiring = wireMail({
     shell,
+    secrets,
     available: () => state.available,
     account: () => state.account,
     async inStep() {
@@ -159,10 +204,27 @@ function rig() {
       });
     }
   };
-  return { shell, library, state, wiring, texts, deliver };
+  return { shell, library, state, wiring, texts, deliver, account };
 }
 
 const draft = () => imapPreset("sam@example.com", "imap.example.com", 993, "sam", NOW);
+
+/** A sign-out on this device, as the app does it. */
+async function signOut(t: ReturnType<typeof rig>): Promise<void> {
+  await t.wiring.end();
+  clearMail(ACCOUNT);
+}
+
+/** A sign-in, in the app's order: the library is ready first, and the account's settings bring the mailbox a moment later. */
+async function signIn(t: ReturnType<typeof rig>, mailbox: Mailbox): Promise<void> {
+  t.wiring.ready();
+  await t.wiring.settled();
+  connectMail(ACCOUNT, mailbox, NOW);
+  await t.wiring.recordChanged();
+  await t.wiring.settled();
+}
+
+const opens = (t: ReturnType<typeof rig>) => t.shell.calls.filter((call) => call.startsWith("open")).length;
 
 describe("wireMail", () => {
   it("connects a mailbox, fetches it, and stores its mail under the mailbox's address", async () => {
@@ -211,6 +273,9 @@ describe("wireMail", () => {
     expect(t.shell.kept.size).toBe(0);
     expect(t.state.leases).toEqual([`release mail-${mailbox.id}`]);
     expect(t.state.told.at(-1)).toEqual({ kind: "off" });
+    // The account keeps its password: the next sign-in fetches with it.
+    expect(t.account.calls.filter((call) => call.startsWith("remove"))).toEqual([]);
+    expect(t.account.items.get(mailbox.id)?.secret).toBe(SECRET);
     // The app drops the device's copy of the record next. With nothing
     // left to end, ending again does nothing.
     clearMail(ACCOUNT);
@@ -242,6 +307,9 @@ describe("wireMail", () => {
     expect(t.state.leases.at(-1)).toBe(`release mail-${mailbox.id}`);
     expect(t.library.keys.size).toBe(2);
     expect(t.state.told.at(-1)).toEqual({ kind: "off" });
+    // The account's password goes too, for every device.
+    expect(t.account.calls).toContain(`remove ${mailbox.id}`);
+    expect(t.account.items.has(mailbox.id)).toBe(false);
   });
 
   it("ends here a mailbox that another device disconnected", async () => {
@@ -255,6 +323,8 @@ describe("wireMail", () => {
     expect(t.shell.kept.size).toBe(0);
     expect(t.shell.calls).toContain(`close ${mailbox.id}`);
     expect(t.state.told.at(-1)).toEqual({ kind: "off" });
+    // Whichever device hears of the end first deletes the account's password.
+    expect(t.account.calls).toContain(`remove ${mailbox.id}`);
   });
 
   it("says that the password is missing for a mailbox that another device connected, and fetches once it is typed", async () => {
@@ -266,6 +336,8 @@ describe("wireMail", () => {
     await t.wiring.settled();
     expect(t.state.told.at(-1)).toEqual({ kind: "refused", reason: "no-secret" });
     expect(t.library.keys.size).toBe(0);
+    // The account was asked first: it holds no password either.
+    expect(t.account.calls).toEqual([`read ${mailbox.id}`]);
     // It does not try again by itself.
     const opens = t.shell.calls.filter((call) => call.startsWith("open")).length;
     for (let minute = 0; minute < 40; minute++) {
@@ -280,6 +352,8 @@ describe("wireMail", () => {
     expect(t.library.keys.size).toBe(1);
     // The record is the same one: nothing was connected anew.
     expect(loadMail(ACCOUNT)?.ended).toEqual([]);
+    // Typed once, it is the account's now.
+    expect(t.account.items.get(mailbox.id)?.secret).toBe(SECRET);
   });
 
   it("acts on new mail and on ticks for its own mailbox only", async () => {
@@ -441,23 +515,200 @@ describe("wireMail", () => {
     expect(t.shell.olderAsked.length).toBe(asked);
   });
 
-  it("after a sign-out and a sign-in, the first fetch opens a fresh connection and says what it needs", async () => {
+  it("sign-in again fetches with the account's password: a fresh connection, and no question", async () => {
+    const t = rig();
+    t.deliver(1);
+    const mailbox = draft();
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    // The sign-out: the shell's connection closes and its copy of the password goes.
+    await signOut(t);
+    expect(t.shell.kept.size).toBe(0);
+    t.deliver(1);
+    const told = t.state.told.length;
+    const before = opens(t);
+    await signIn(t, mailbox);
+    // The account's password went to the shell's keeping, for the server it was typed for.
+    expect(t.shell.calls).toContain(`secretStore ${mailbox.id} imap.example.com`);
+    expect(t.shell.kept.get(mailbox.id)).toBe(SECRET);
+    expect(cachedStamp(ACCOUNT, mailbox.id)).toBe(t.account.items.get(mailbox.id)!.updatedAt);
+    // Not "could not be reached": the connection of before is not used again.
+    expect(opens(t)).toBeGreaterThan(before);
+    expect(t.state.told.slice(told)).not.toContainEqual({ kind: "refused", reason: "no-secret" });
+    expect(t.state.told.at(-1)?.kind).toBe("idle");
+    expect(t.library.keys.size).toBe(2);
+    for (const text of [...t.texts, ...t.shell.calls, ...t.account.calls, localStorage.getItem(`engram-mail-secret:${ACCOUNT}`) ?? ""]) {
+      expect(text).not.toContain(SECRET);
+    }
+  });
+
+  it("connect keeps the account's password before the record", async () => {
+    const t = rig();
+    const mailbox = draft();
+    const said = await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    expect(said.ok).toBe(true);
+    expect(t.account.calls[0]).toBe(`write ${mailbox.id}`);
+    // The login was checked first, and no device could see the record yet.
+    expect(t.account.atWrite).toEqual({ record: undefined, opened: true, kept: true });
+    expect(t.account.items.get(mailbox.id)?.secret).toBe(SECRET);
+    expect(cachedStamp(ACCOUNT, mailbox.id)).toBe(t.account.items.get(mailbox.id)!.updatedAt);
+  });
+
+  it("a connect the account cannot take keeps nothing", async () => {
+    const t = rig();
+    const mailbox = draft();
+    t.account.failWrite = new TypeError("Load failed");
+    const said = await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    expect(said).toEqual({ ok: false, state: { kind: "waiting", reason: "offline" }, account: true });
+    expect(loadMail(ACCOUNT)).toBeUndefined();
+    expect(t.shell.kept.size).toBe(0);
+    expect(t.shell.calls).toContain(`close ${mailbox.id}`);
+    expect(t.state.leases).toEqual([]);
+    // A server from before secrets says so.
+    t.account.failWrite = new OldServer();
+    const old = await t.wiring.connect(draft(), SECRET);
+    expect(old).toEqual({ ok: false, state: { kind: "refused", reason: "old-server" }, account: true });
+    expect(loadMail(ACCOUNT)).toBeUndefined();
+  });
+
+  it("a connect whose record the settings refuse leaves no password on the account", async () => {
+    const t = rig();
+    const mailbox = draft();
+    // A newer version of the app set the account's mail up.
+    localStorage.setItem(`engram-mail:${ACCOUNT}`, JSON.stringify({ v: 2, changedAt: NOW, later: true }));
+    const said = await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    expect(said).toMatchObject({ ok: false, record: true });
+    expect(t.account.items.has(mailbox.id)).toBe(false);
+    expect(t.shell.kept.size).toBe(0);
+  });
+
+  it("save password puts the new password on the account; without the server it stays on this Mac", async () => {
     const t = rig();
     const mailbox = draft();
     await t.wiring.connect(mailbox, SECRET);
     await t.wiring.settled();
-    // The sign-out: the shell's connection closes and the password goes.
-    await t.wiring.end();
-    clearMail(ACCOUNT);
-    // The sign-in, in the app's order: the library is ready first, and the
-    // account's settings bring the mailbox back a moment later.
-    t.wiring.ready();
+    const first = t.account.items.get(mailbox.id)!.updatedAt;
+    const said = await t.wiring.retype("a new password");
     await t.wiring.settled();
+    expect(said.ok).toBe(true);
+    expect(t.account.items.get(mailbox.id)).toEqual({ secret: "a new password", updatedAt: first + 1 });
+    expect(cachedStamp(ACCOUNT, mailbox.id)).toBe(first + 1);
+    t.account.failWrite = new TypeError("Load failed");
+    const lost = await t.wiring.retype("a newer password");
+    expect(lost).toEqual({ ok: false, state: { kind: "waiting", reason: "offline" }, account: true });
+    // Trouble with the network does not cost the password on this Mac.
+    expect(t.shell.kept.get(mailbox.id)).toBe("a newer password");
+    expect(t.account.items.get(mailbox.id)?.secret).toBe("a new password");
+    expect(cachedStamp(ACCOUNT, mailbox.id)).toBe(first + 1);
+  });
+
+  it("a read that cannot reach the server waits, it does not ask, and tries again by itself", async () => {
+    const t = rig();
+    t.deliver(1);
+    const mailbox = draft();
+    // Another device connected the mailbox; the account holds its password.
+    t.account.items.set(mailbox.id, { secret: SECRET, updatedAt: 5 });
+    t.account.failRead = new TypeError("Load failed");
     connectMail(ACCOUNT, mailbox, NOW);
     await t.wiring.recordChanged();
     await t.wiring.settled();
-    // Not "could not be reached": the connection of before is not used again.
-    expect(t.state.told.at(-1)).toEqual({ kind: "refused", reason: "no-secret" });
+    expect(t.state.told.at(-1)).toEqual({ kind: "waiting", reason: "offline" });
+    expect(t.state.told).not.toContainEqual({ kind: "refused", reason: "no-secret" });
+    t.account.failRead = undefined;
+    for (let minute = 0; minute < 2; minute++) {
+      t.wiring.tick(mailbox.id);
+    }
+    await t.wiring.settled();
+    expect(t.state.told.at(-1)?.kind).toBe("idle");
+    expect(t.library.keys.size).toBe(1);
+  });
+
+  it("a refused login tries the account's newer password once", async () => {
+    const t = rig();
+    t.deliver(1);
+    const mailbox = draft();
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    const noted = cachedStamp(ACCOUNT, mailbox.id);
+    // The password was changed on another Mac; this Mac's copy is stale.
+    t.account.items.set(mailbox.id, { secret: "the newer one", updatedAt: noted + 10 });
+    const opened = t.shell.open;
+    t.shell.open = async (held) => {
+      if (t.shell.kept.get(held.id) !== "the newer one") {
+        t.shell.calls.push(`open ${held.id}`);
+        throw new NativeMailError("login", "the mail server refused the user or the password");
+      }
+      return opened(held);
+    };
+    await signOut(t);
+    t.shell.kept.set(mailbox.id, SECRET);
+    noteCached(ACCOUNT, mailbox.id, noted);
+    const before = opens(t);
+    const stores = t.shell.calls.filter((call) => call.startsWith("secretStore")).length;
+    await signIn(t, mailbox);
+    expect(opens(t) - before).toBe(2);
+    expect(t.shell.calls.filter((call) => call.startsWith("secretStore")).length - stores).toBe(1);
+    expect(t.state.told.at(-1)?.kind).toBe("idle");
+    expect(cachedStamp(ACCOUNT, mailbox.id)).toBe(noted + 10);
+  });
+
+  it("a refused login with no newer password logs in once", async () => {
+    const t = rig();
+    const mailbox = draft();
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    const noted = cachedStamp(ACCOUNT, mailbox.id);
+    t.shell.open = async (held) => {
+      t.shell.calls.push(`open ${held.id}`);
+      throw new NativeMailError("login", "the mail server refused the user or the password");
+    };
+    await signOut(t);
+    t.shell.kept.set(mailbox.id, SECRET);
+    noteCached(ACCOUNT, mailbox.id, noted);
+    const before = opens(t);
+    await signIn(t, mailbox);
+    expect(opens(t) - before).toBe(1);
+    expect(t.state.told.at(-1)).toEqual({ kind: "refused", reason: "login" });
+    expect(t.account.calls).toContain(`read ${mailbox.id}`);
+  });
+
+  it("a record this build cannot read deletes no password", async () => {
+    const t = rig();
+    const mailbox = draft();
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    // A newer build on another device wrote a record this one cannot use.
+    localStorage.setItem(
+      `engram-mail:${ACCOUNT}`,
+      JSON.stringify({ v: 1, changedAt: NOW + 5, mailbox: { ...mailbox, kind: "outlook" }, ended: [] }),
+    );
+    await t.wiring.recordChanged();
+    expect(t.account.calls.filter((call) => call.startsWith("remove"))).toEqual([]);
+    expect(t.account.items.get(mailbox.id)?.secret).toBe(SECRET);
+  });
+
+  it("the sweep deletes what has ended and nothing else", async () => {
+    const t = rig();
+    // Nothing has ended: the account is not even asked.
+    t.wiring.ready();
+    await t.wiring.settled();
+    expect(t.account.calls).toEqual([]);
+    const gone = draft();
+    const mailbox = draft();
+    connectMail(ACCOUNT, gone, NOW);
+    connectMail(ACCOUNT, mailbox, NOW + 1);
+    expect(loadMail(ACCOUNT)?.ended).toEqual([gone.id]);
+    t.account.items.set(gone.id, { secret: "old", updatedAt: 1 });
+    t.account.items.set(mailbox.id, { secret: SECRET, updatedAt: 2 });
+    t.account.items.set("0123456789abcdef", { secret: "on its way", updatedAt: 3 });
+    t.wiring.ready();
+    await t.wiring.settled();
+    expect(t.account.calls).toContain("ids");
+    expect(t.account.calls.filter((call) => call.startsWith("remove"))).toEqual([`remove ${gone.id}`]);
+    expect([...t.account.items.keys()].sort()).toEqual(["0123456789abcdef", mailbox.id].sort());
   });
 
   it("checks by the page's clock while the shell has no connection to tick for, and only then", async () => {

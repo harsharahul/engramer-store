@@ -1,7 +1,13 @@
 /**
  * The account's mailbox on this device, put together: the record in the
- * account's settings, the shell's connection, the lease, the sessions and
- * what starts them.
+ * account's settings, the account's sealed password, the shell's
+ * connection, the lease, the sessions and what starts them.
+ *
+ * The password is typed once and kept by the account; the shell's keychain
+ * holds a copy. A device with no copy, or with one the mail server refuses
+ * while the account holds a newer one, takes the account's. A mailbox that
+ * has ended (it is named in the record's `ended`) takes its password off
+ * the account, on whichever device hears of it first.
  *
  * The app hands in what only it has (the signed-in account, the library,
  * the activity panel) and tells this part what happens: the library is
@@ -19,9 +25,12 @@ import {
   type MailNative,
   type MailShell,
   type MailState,
+  type PasswordTrouble,
   type SessionEnd,
 } from "./live";
 import type { MailIngest } from "./importer";
+import { OldServer } from "./lease";
+import { cachedStamp, noteCached, type AccountSecrets } from "./secret";
 import {
   connectMail,
   disconnectMail,
@@ -43,6 +52,8 @@ const WINDOW_MOST_DAYS = 50 * MAIL_WINDOW_DAYS;
 
 export interface WirePorts {
   shell: MailShell & MailNative;
+  /** The account's sealed passwords. */
+  secrets: AccountSecrets;
   /** Whether this app can read a mailbox (the Mac app). */
   available(): boolean;
   /** The signed-in account, if there is one. */
@@ -101,7 +112,7 @@ export interface MailWiring {
    * this device. Called while the account can still reach the server.
    */
   end(): Promise<void>;
-  /** Resolves when no session runs. */
+  /** Resolves when no session runs and no password is being taken off the account. */
   settled(): Promise<void>;
 }
 
@@ -118,7 +129,55 @@ export function wireMail(ports: WirePorts): MailWiring {
    */
   let known: string | undefined;
 
-  const transport = shellTransport({ shell, mailbox: held, now: ports.now });
+  /**
+   * Puts the account's password in the shell's keeping, where it may help:
+   * any one when the shell has none, and only a newer one than the copy it
+   * tried when the mail server refused that copy. A server that cannot say
+   * ends the session as "waiting", never as "type the password".
+   */
+  const recover = async (mailbox: Mailbox, code: PasswordTrouble): Promise<boolean> => {
+    const account = ports.account();
+    if (!account) {
+      return false;
+    }
+    let item: Awaited<ReturnType<AccountSecrets["read"]>>;
+    try {
+      item = await ports.secrets.read(mailbox);
+    } catch (caught) {
+      if (caught instanceof OldServer) {
+        return false;
+      }
+      throw new Error("the account's password could not be read");
+    }
+    if (!item || (code !== "no-secret" && item.updatedAt <= cachedStamp(account, mailbox.id))) {
+      return false;
+    }
+    await shell.secretStore(mailbox.id, mailbox.host, item.secret);
+    noteCached(account, mailbox.id, item.updatedAt);
+    return true;
+  };
+
+  const transport = shellTransport({ shell, mailbox: held, now: ports.now, recover });
+
+  /** Takes the passwords of mailboxes that have ended off the account. */
+  let sweeping: Promise<void> | undefined;
+  const sweep = (): void => {
+    const account = ports.account();
+    const ended = account ? (loadMail(account)?.ended ?? []) : [];
+    if (sweeping || ended.length === 0) {
+      return;
+    }
+    sweeping = (async () => {
+      const ids = await ports.secrets.ids();
+      await Promise.all(ids.filter((id) => ended.includes(id)).map((id) => ports.secrets.remove(id)));
+    })()
+      .catch(() => {
+        // The next sweep tries again.
+      })
+      .finally(() => {
+        sweeping = undefined;
+      });
+  };
   /** What hears the minute tick: the session that runs, to keep its lease. */
   const ticking = new Set<() => void>();
   /** When the shell last sent a tick; the page's clock stands in when it has not for a while. */
@@ -180,12 +239,18 @@ export function wireMail(ports: WirePorts): MailWiring {
     const before = known;
     known = now;
     if (before) {
-      // Disconnected, here or on another device, or another mailbox took its place.
+      // Disconnected, here or on another device, or another mailbox took
+      // its place. Only an end the record names takes the password off the
+      // account: a record this build cannot read is no end.
+      const account = ports.account();
+      const ended = account !== undefined && (loadMail(account)?.ended ?? []).includes(before);
+      const removed = ended ? ports.secrets.remove(before).catch(() => {}) : Promise.resolve();
       if (ports.available()) {
         await endHere(before);
       } else {
         scheduler.stop();
       }
+      await removed;
     }
     if (now) {
       scheduler.trigger("open");
@@ -211,7 +276,18 @@ export function wireMail(ports: WirePorts): MailWiring {
     keep: (mailbox: Mailbox) => void,
     again = false,
   ) => {
-    const said = await connectMailbox({ native: shell, keep, now: ports.now, again }, mailbox, secret);
+    const account = ports.account();
+    const share = async (box: Mailbox, typed: string) => {
+      const stamp = await ports.secrets.write(box, typed);
+      if (account) {
+        noteCached(account, box.id, stamp);
+      }
+    };
+    const said = await connectMailbox({ native: shell, keep, share, now: ports.now, again }, mailbox, secret);
+    if (!said.ok && said.record && !again) {
+      // The account took the password, and the settings refused the record.
+      await ports.secrets.remove(mailbox.id).catch(() => {});
+    }
     if (said.ok) {
       await recordChanged();
       scheduler.trigger("manual");
@@ -222,6 +298,7 @@ export function wireMail(ports: WirePorts): MailWiring {
   return {
     ready() {
       known ??= held()?.id;
+      sweep();
       scheduler.trigger("unlock");
     },
     changed(mailboxId) {
@@ -243,7 +320,10 @@ export function wireMail(ports: WirePorts): MailWiring {
       ticking.forEach((run) => run());
       scheduler.tick();
     },
-    online: () => scheduler.trigger("online"),
+    online() {
+      sweep();
+      scheduler.trigger("online");
+    },
     recordChanged,
     async connect(draft, secret) {
       const account = ports.account();
@@ -328,6 +408,8 @@ export function wireMail(ports: WirePorts): MailWiring {
       // It is waited for, but not for long: a sign-out does not hang on it.
       await Promise.race([scheduler.settled(), new Promise<void>((resolve) => setTimeout(resolve, END_WAIT_MS))]);
     },
-    settled: () => scheduler.settled(),
+    async settled() {
+      await Promise.all([scheduler.settled(), sweeping]);
+    },
   };
 }

@@ -43,6 +43,7 @@ import { clearDecisions, decide, decided } from "./decisions";
 import { clearMail, MAIL_EVENT, mailEvents, type Mailbox } from "./mail/mailbox";
 import { acquireLease, leaseDevice, releaseLease } from "./mail/lease";
 import type { MailState } from "./mail/live";
+import { accountSecrets } from "./mail/secret";
 import { wireMail } from "./mail/wire";
 import { forgetSettings, pullSettings } from "./settingsync";
 import { deletionProof } from "./accountdeletion";
@@ -474,7 +475,7 @@ interface StoreState {
   importMail: (sources: UploadSource[]) => Promise<ImportReport>;
   /** What the fetch of the account's mailbox is doing on this device. */
   mailLive: MailState;
-  /** Connects a mailbox: the password goes to the Keychain, the login is checked, then the mailbox is kept and fetched. */
+  /** Connects a mailbox: the password goes to the Keychain, the login is checked, the account keeps the password sealed, then the mailbox is kept and fetched. */
   connectMailbox: (
     draft: Mailbox,
     secret: string,
@@ -1702,6 +1703,8 @@ export const useStore = create<StoreState>((set, get) => {
       listOlder: nativeMailListOlder,
       fetch: nativeMailFetch,
     },
+    // Sealed and opened here with the account's key: the server reads none of it.
+    secrets: accountSecrets(masterKey),
     available: () => mailCapable,
     account: () => get().session?.email,
     inStep: async () => {
@@ -2052,8 +2055,9 @@ export const useStore = create<StoreState>((set, get) => {
     logout: (reason) => {
       const account = get().session?.email;
       // The account's mailbox ends on this device: its session stops, its
-      // lease is let go and its password leaves the Keychain. Asked for
-      // first, while the account can still reach the server.
+      // lease is let go and its password leaves the Keychain (the account
+      // keeps its sealed copy). Asked for first, while the account can
+      // still reach the server.
       void mailWiring.end();
       mailReadyFor = undefined;
       if (account) {
