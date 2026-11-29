@@ -47,3 +47,6 @@ docs/codemap/
 apps/desktop/src-tauri/ios/EngramCore.xcframework/
 apps/desktop/src-tauri/ios/Generated/
 apps/desktop/src-tauri/ios/.core-build/
+
+# The local mail server for live checks: its password and certificate.
+tools/mailbox/.run/

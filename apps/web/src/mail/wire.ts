@@ -22,10 +22,22 @@ import {
   type SessionEnd,
 } from "./live";
 import type { MailIngest } from "./importer";
-import { connectMail, disconnectMail, leaseName, loadMail, mailboxOf, saveProgress, type Mailbox } from "./mailbox";
+import {
+  connectMail,
+  disconnectMail,
+  leaseName,
+  loadMail,
+  MAIL_WINDOW_DAYS,
+  mailboxOf,
+  saveProgress,
+  type Cursor,
+  type Mailbox,
+} from "./mailbox";
 
 /** How long a sign-out waits for the session in hand to end. */
 const END_WAIT_MS = 5_000;
+/** "Fetch older mail" moves the window back no further than this. */
+const WINDOW_MOST_DAYS = 50 * MAIL_WINDOW_DAYS;
 
 export interface WirePorts {
   shell: MailShell & MailNative;
@@ -67,6 +79,12 @@ export interface MailWiring {
   disconnect(): Promise<void>;
   /** "Fetch mail now". */
   fetchNow(): void;
+  /** "Fetch older mail": a year more of the mailbox's history. */
+  older(): void;
+  /** Tries the messages that were given up on again. */
+  retrySkipped(): void;
+  /** Empties the list of messages that were given up on, and fetches none of them. */
+  dismissSkipped(): void;
   /** Stop: the session in hand ends after its messages in hand. */
   stop(): void;
   /**
@@ -163,8 +181,24 @@ export function wireMail(ports: WirePorts): MailWiring {
     }
   };
 
-  const keepSecret = async (mailbox: Mailbox, secret: string, keep: (mailbox: Mailbox) => void) => {
-    const said = await connectMailbox({ native: shell, keep, now: ports.now }, mailbox, secret);
+  /** Changes the connected mailbox's record; false when there is none to change. */
+  const change = (apply: (mailbox: Mailbox) => Mailbox): boolean => {
+    const account = ports.account();
+    const mine = held();
+    return account !== undefined && mine !== undefined && saveProgress(account, mine.id, apply, ports.now());
+  };
+  const eachCursor = (mailbox: Mailbox, apply: (cursor: Cursor) => Cursor): Mailbox => ({
+    ...mailbox,
+    cursor: Object.fromEntries(Object.entries(mailbox.cursor).map(([folder, cursor]) => [folder, apply(cursor)])),
+  });
+
+  const keepSecret = async (
+    mailbox: Mailbox,
+    secret: string,
+    keep: (mailbox: Mailbox) => void,
+    again = false,
+  ) => {
+    const said = await connectMailbox({ native: shell, keep, now: ports.now, again }, mailbox, secret);
     if (said.ok) {
       await recordChanged();
       scheduler.trigger("manual");
@@ -204,11 +238,16 @@ export function wireMail(ports: WirePorts): MailWiring {
       }
       // The record stays as it is; a login under another name is kept with it.
       const account = ports.account();
-      return keepSecret(mine, secret, (mailbox) => {
-        if (account && mailbox.user !== mine.user) {
-          saveProgress(account, mine.id, (kept) => ({ ...kept, user: mailbox.user }), ports.now());
-        }
-      });
+      return keepSecret(
+        mine,
+        secret,
+        (mailbox) => {
+          if (account && mailbox.user !== mine.user) {
+            saveProgress(account, mine.id, (kept) => ({ ...kept, user: mailbox.user }), ports.now());
+          }
+        },
+        true,
+      );
     },
     async disconnect() {
       const account = ports.account();
@@ -219,6 +258,37 @@ export function wireMail(ports: WirePorts): MailWiring {
       await recordChanged();
     },
     fetchNow: () => scheduler.trigger("manual"),
+    older() {
+      // The window moves back a year, and the history is walked again
+      // from the newest message down. Only below the old end would not do:
+      // a message with an old day and a high UID (mail that was moved into
+      // the folder) lies inside the part already walked, where the first
+      // window passed it by. What the library holds is only listed.
+      const moved = change((mailbox) =>
+        eachCursor({ ...mailbox, windowDays: Math.min(mailbox.windowDays + MAIL_WINDOW_DAYS, WINDOW_MOST_DAYS) }, (cursor) => ({
+          ...cursor,
+          oldestUid: cursor.newestUid + 1,
+          done: false,
+        })),
+      );
+      if (moved) {
+        scheduler.trigger("manual");
+      }
+    },
+    retrySkipped() {
+      // The list is emptied and the history is walked again from the
+      // newest message down. What the library holds is only listed; what
+      // it does not hold, the skipped messages among it, is fetched.
+      const emptied = change((mailbox) =>
+        eachCursor({ ...mailbox, skipped: [] }, (cursor) => ({ ...cursor, oldestUid: cursor.newestUid + 1, done: false })),
+      );
+      if (emptied) {
+        scheduler.trigger("manual");
+      }
+    },
+    dismissSkipped() {
+      change((mailbox) => ({ ...mailbox, skipped: [] }));
+    },
     stop: () => scheduler.stop(),
     async end() {
       const id = known ?? held()?.id;

@@ -229,7 +229,8 @@ describe("runMailSession", () => {
     const t = setup();
     t.server.deliver(5);
     const end = await t.session();
-    expect(end.state).toEqual({ kind: "idle", lastChecked: NOW, kept: 5 });
+    // Not "up to date" yet: the history may go on below.
+    expect(end.state).toEqual({ kind: "idle", lastChecked: NOW, kept: 5, more: true });
     expect(t.library.stored.map((stored) => stored.key)).toEqual([5, 4, 3, 2, 1].map((uid) => `<m${uid}@example.com>`));
     // Every byte of each message, and where it came from.
     expect(t.library.stored.every((stored) => stored.bytes === 300)).toBe(true);
@@ -408,7 +409,8 @@ describe("runMailSession", () => {
     t.server.deliver(30);
     t.activity.onUpdate = () => t.controller.abort();
     const end = await t.session();
-    expect(end.state.kind).toBe("idle");
+    // The state says that it was stopped, and that more is left.
+    expect(end.state).toMatchObject({ kind: "idle", more: true, stopped: true });
     // The messages in hand were finished; no further one was begun.
     expect(t.library.stored.length).toBeGreaterThanOrEqual(1);
     expect(t.library.stored.length).toBeLessThanOrEqual(2);
@@ -715,6 +717,28 @@ describe("runMailSession", () => {
     expect(end.state).toEqual({ kind: "waiting", reason: "locked" });
     expect(t.library.stored).toEqual([]);
     expect(t.settings.held!.skipped).toEqual([]);
+  });
+
+  it("does not write its cursor over one that was changed while it ran", async () => {
+    const t = setup();
+    t.server.deliver(30);
+    // The person asks for the skipped messages again in the middle: the
+    // list is emptied and the history is to be walked again from the top.
+    const asked = { uidValidity: 7, newestUid: 30, oldestUid: 31, done: false };
+    t.activity.onUpdate = (done) => {
+      if (done === 3) {
+        t.settings.held = { ...t.settings.held!, skipped: [], cursor: { INBOX: asked } };
+      }
+    };
+    const end = await t.session();
+    // The session's own cursor, which is older, did not come back.
+    expect(t.settings.held!.cursor.INBOX).toEqual(asked);
+    // It stopped at its next save, and a further session goes on from what was asked.
+    expect(t.library.stored.length).toBeLessThanOrEqual(22);
+    expect(end.more).toBe(true);
+    await t.untilQuiet();
+    expect(t.library.stored.length).toBe(30);
+    expect(t.settings.held!.cursor.INBOX).toEqual({ uidValidity: 7, newestUid: 30, oldestUid: 1, done: true });
   });
 
   it("ends the activity and lets go of the lease when the cursor cannot be saved", async () => {

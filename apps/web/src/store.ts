@@ -475,13 +475,22 @@ interface StoreState {
   /** What the fetch of the account's mailbox is doing on this device. */
   mailLive: MailState;
   /** Connects a mailbox: the password goes to the Keychain, the login is checked, then the mailbox is kept and fetched. */
-  connectMailbox: (draft: Mailbox, secret: string) => Promise<{ ok: true } | { ok: false; state: MailState }>;
+  connectMailbox: (
+    draft: Mailbox,
+    secret: string,
+  ) => Promise<{ ok: true } | { ok: false; state: MailState; record?: boolean }>;
   /** The connected mailbox's password, typed on a device that does not keep it. */
-  retypeMailPassword: (secret: string) => Promise<{ ok: true } | { ok: false; state: MailState }>;
+  retypeMailPassword: (secret: string) => Promise<{ ok: true } | { ok: false; state: MailState; record?: boolean }>;
   /** Disconnects the mailbox. The mail already kept stays. */
   disconnectMailbox: () => Promise<void>;
   fetchMailNow: () => void;
   stopMailFetch: () => void;
+  /** A year more of the mailbox's history. */
+  fetchOlderMail: () => void;
+  /** Tries the messages that were given up on again. */
+  retrySkippedMail: () => void;
+  /** Empties the list of messages that were given up on. */
+  dismissSkippedMail: () => void;
   /** The owner's Retry: readings that failed three times start their count again. Answers how many. */
   retryFailedReadings: () => Promise<number>;
   /** Stores one new file in a folder, without an upload row; answers its id. */
@@ -1744,8 +1753,9 @@ export const useStore = create<StoreState>((set, get) => {
           set({ activity: { ...get().activity, job: null } });
         }
       },
-      // Without the library in step, what it holds cannot be told from what is new.
-      locked: () => get().session === null || !get().serverSynced,
+      // Locked is the vault without its keys, and nothing else: a library
+      // that is not in step yet is brought in step by the session itself.
+      locked: () => get().session === null,
       online: () => typeof navigator === "undefined" || navigator.onLine !== false,
     },
     tell: (state) => set({ mailLive: state }),
@@ -3133,6 +3143,9 @@ export const useStore = create<StoreState>((set, get) => {
     disconnectMailbox: () => mailWiring.disconnect(),
     fetchMailNow: () => mailWiring.fetchNow(),
     stopMailFetch: () => mailWiring.stop(),
+    fetchOlderMail: () => mailWiring.older(),
+    retrySkippedMail: () => mailWiring.retrySkipped(),
+    dismissSkippedMail: () => mailWiring.dismissSkipped(),
 
     // Album edits are metadata rewrites, one sealed write per file in one
     // request; a file already in (or out of) the album is left alone.

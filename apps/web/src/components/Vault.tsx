@@ -37,6 +37,8 @@ import {
 import { SCENES } from "../intel/scenes";
 import { collectDropped, fromDirectoryInput, type TreeFile } from "../uploader";
 import { routeDrop, routeTree } from "../mail/route";
+import { mailCommands } from "../mail/commands";
+import { loadMail, MAIL_EVENT, mailboxOf, mailEvents } from "../mail/mailbox";
 import { MOBILE_QUERY, useMediaQuery, useViewportWidth } from "../media";
 import {
   DETAILS_DEFAULT,
@@ -80,7 +82,7 @@ import {
   markUnlockDeclined,
   unlockDeclined,
 } from "../unlock";
-import { nativeOpenWith, nativeShell, nativeUnlockAvailable, pickPhotos } from "../native";
+import { nativeMailAvailable, nativeOpenWith, nativeShell, nativeUnlockAvailable, pickPhotos } from "../native";
 import {
   installSettingsSync,
   pullSettings,
@@ -310,6 +312,29 @@ export function Vault() {
       setView({ kind: "folder", id: null });
     }
   }, [localMode, view.kind]);
+  // What the palette offers for mail: whether this app can read a mailbox,
+  // and whether the account has one connected.
+  const [mailCan, setMailCan] = useState(false);
+  const [mailConnected, setMailConnected] = useState(false);
+  const mailAccount = store.session?.email;
+  useEffect(() => {
+    let shown = true;
+    void nativeMailAvailable().then((can) => {
+      if (shown) {
+        setMailCan(can);
+      }
+    });
+    return () => {
+      shown = false;
+    };
+  }, []);
+  useEffect(() => {
+    const read = () => setMailConnected(mailAccount ? mailboxOf(loadMail(mailAccount)) !== undefined : false);
+    read();
+    mailEvents.addEventListener(MAIL_EVENT, read);
+    return () => mailEvents.removeEventListener(MAIL_EVENT, read);
+  }, [mailAccount]);
+  const mailFetching = store.mailLive.kind === "fetching";
   const [query, setQuery] = useState("");
   const [layout, setLayout] = useState<"grid" | "list">(() => loadPref("engramer-layout", "grid"));
   const [sort, setSort] = useState<SortState>(() => loadPref("engramer-sort", { key: "name", dir: 1 }));
@@ -2160,6 +2185,14 @@ export function Vault() {
         : []),
       { id: "upload", label: "Upload files", hint: "encrypt and store", run: () => fileInput.current?.click() },
       { id: "import-mail", label: "Import mail", hint: "from .eml or .mbox files", run: () => mailInput.current?.click() },
+      ...mailCommands(
+        { canFetch: mailCan, connected: mailConnected, fetching: mailFetching },
+        {
+          openProfile: () => setView({ kind: "profile" }),
+          fetchNow: () => store.fetchMailNow(),
+          stop: () => store.stopMailFetch(),
+        },
+      ),
       { id: "new-note", label: "New note", hint: "write, encrypted", run: () => setNewNoteOpen(true) },
       {
         id: "new-document",
@@ -2308,11 +2341,11 @@ export function Vault() {
         run: signOut,
       },
     ],
-    // Built once per vault; the one input that changes after the first
-    // paint is whether the vault lives on this device, which the user
-    // record settles moments after sign-in.
+    // Built once per vault; the inputs that change after the first paint
+    // are whether the vault lives on this device, which the user record
+    // settles moments after sign-in, and what can be done about mail.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [localMode],
+    [localMode, mailCan, mailConnected, mailFetching],
   );
 
   const toggleLayout = () => {

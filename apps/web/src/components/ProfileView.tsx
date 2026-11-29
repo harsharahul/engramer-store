@@ -97,6 +97,7 @@ import {
 import { diagEntries, diagText, onDiag } from "../diag";
 import { AdminBody } from "./AdminPanel";
 import { Button, buttonVariants } from "./ui/button";
+import { ProfileMail } from "./ProfileMail";
 import {
   ClockGlyph,
   KeyGlyph,
@@ -1393,6 +1394,9 @@ export function ProfileView(props: {
           ))}
         </section>
       )}
+
+      {/* Beside the watched folders: both bring files in by themselves. */}
+      <ProfileMail />
 
       <section className="profile-card">
         <h3>This device</h3>

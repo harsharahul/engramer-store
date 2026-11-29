@@ -153,6 +153,44 @@ the window.
   attachment list) stored beside it. Characters the standard font cannot draw
   appear as "?", and the PDF says so.
 
+### A connected mailbox
+
+The Mac app can fetch a mailbox by itself, so mail reaches the vault without
+an export. A mailbox is connected in Profile, under Mail: Gmail or iCloud
+with an app password, or another provider with its IMAP server (TLS on its
+own port, 993 by default).
+
+- **What is fetched.** New mail as it arrives, and the mailbox's history of
+  the last 12 months, newest first. "Fetch a year more" goes further back.
+  For Gmail it is All Mail, so sent mail is included; for other providers it
+  is the inbox. Each message is stored through the same path as an imported
+  one, under Mail/<address>, and is understood, searched and shown on the
+  Timeline like any other email.
+- **The mailbox is only read.** The app opens folders read-only and fetches
+  without marking anything read. It cannot send, move, flag or delete.
+- **On the device.** The Mac fetches the mail, encrypts it there and uploads
+  ciphertext. The vault's server never sees a message and never sees the
+  mailbox's password.
+- **The password.** It is kept in the Keychain of the Mac it was typed on,
+  together with the mail server it was typed for, and is sent to no other
+  server. It is not synced to other devices. Signing out, removing the vault
+  and disconnecting the mailbox delete it. An app password opens the whole
+  mailbox and can also send mail for it: revoke one at any time where it was
+  made (Google Account, Security, App passwords; Apple Account, Sign-In and
+  Security, App-Specific Passwords).
+- **Nothing twice, nothing lost without a word.** A message already in the
+  vault is not fetched again, and one device fetches at a time. A message
+  that fails is tried in three sessions and then counted in Profile by what
+  went wrong, where it can be tried again. A message over 50 MB is counted
+  at once.
+- **Visible and in hand.** The bell shows a fetch with its count and Stop.
+  Profile says what the fetch is doing in one sentence (up to date,
+  fetching, waiting for the network, waiting for the password, another
+  device is fetching), with Fetch mail now and Disconnect. Disconnecting
+  keeps the mail already stored.
+- **Other devices.** The web app and the iPhone app do not fetch. They show
+  the mail the Mac fetched, like every other file, and say who fetches.
+
 ## Search in plain words
 
 In the Mac and iPhone apps on macOS 26 and iOS 26, a search written as a

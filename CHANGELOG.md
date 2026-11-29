@@ -6,6 +6,24 @@ All notable changes to Engram Store are documented here, following
 ## [Unreleased]
 
 ### Added
+- **The Mac app fetches a mailbox by itself.** Connect Gmail or iCloud with
+  an app password, or another mailbox by its IMAP server (TLS on its own
+  port, 993 by default), in Profile, under Mail. New mail is
+  fetched as it arrives, and the last 12 months of history follow, newest
+  first; "Fetch a year more" goes further back. Each
+  message is stored like an imported one, so its bookings, bills and
+  invites reach the Timeline and search. The mailbox is only read: nothing
+  in it is marked, moved or deleted.
+- **The mail password stays on the Mac.** It is kept in the Keychain
+  together with the mail server it was typed for and is sent to no other
+  server. The vault's server never sees it or the mail. Signing out and
+  disconnecting delete it.
+- **A fetch you can see and stop.** The bell shows the count and Stop.
+  Profile says in one sentence what the fetch is doing, with Fetch mail
+  now and Disconnect, and counts the messages that could not be fetched by
+  what went wrong. The command palette offers "Connect a mailbox" and
+  "Fetch mail now" on the Mac app. Other devices show the fetched mail and
+  say that the Mac app fetches it.
 - **A bill that arrives by mail goes to the Timeline without a question.**
   Where a mail states one day to pay under a label that says due or pay
   ("Due date", "Pay by", "Payment due"), with the date straight after the

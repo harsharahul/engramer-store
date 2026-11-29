@@ -95,6 +95,45 @@ async fn lists_new_mail_above_the_cursor_with_size_date_and_message_id() {
 }
 
 #[tokio::test]
+async fn asks_the_server_for_news_before_it_lists_new_mail() {
+    // A server shows a connection what arrived only when the connection
+    // asks: a search on a connection that did not ask does not see a
+    // message that another connection was just told of.
+    let mut steps = login_steps();
+    steps.push(expect(
+        "NOOP",
+        "* 173 EXISTS\r\n{tag} OK NOOP completed\r\n",
+    ));
+    steps.push(expect(
+        "UID SEARCH UID 4392:*",
+        "* SEARCH 4392\r\n{tag} OK SEARCH completed\r\n",
+    ));
+    steps.push(expect(
+        "UID FETCH 4392 ",
+        &format!(
+            "{}{{tag}} OK FETCH completed\r\n",
+            listed(
+                173,
+                4392,
+                99,
+                "18-Jul-2026 02:44:25 +0000",
+                Some("<new@example.com>"),
+                ""
+            ),
+        ),
+    ));
+    let (mut session, transcript) = open(steps).await;
+    let new = session.list_new(4391, 10).await.expect("lists");
+    assert_eq!(
+        new.iter().map(|message| message.uid).collect::<Vec<_>>(),
+        vec![4392]
+    );
+    let sent = transcript.lines();
+    let at = |command: &str| sent.iter().position(|line| line.starts_with(command));
+    assert!(at("NOOP") < at("UID SEARCH"));
+}
+
+#[tokio::test]
 async fn lists_new_mail_oldest_first_and_at_most_the_limit() {
     let mut steps = login_steps();
     steps.push(expect(

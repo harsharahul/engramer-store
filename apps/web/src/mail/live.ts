@@ -62,7 +62,12 @@ export type MailRefusal =
 /** What the fetch of the account's mailbox is doing. */
 export type MailState =
   | { kind: "off" }
-  | { kind: "idle"; lastChecked: number; kept: number }
+  /**
+   * No session runs. `more`: mail is left to fetch (a backlog, or a message
+   * to try again), so this is not "up to date". `stopped`: the person
+   * stopped the fetch.
+   */
+  | { kind: "idle"; lastChecked: number; kept: number; more?: boolean; stopped?: boolean }
   | { kind: "fetching"; done: number; total: number }
   | { kind: "waiting"; reason: "another-device" | "locked" | "offline" | "throttled"; until?: number }
   | { kind: "refused"; reason: MailRefusal };
@@ -308,24 +313,35 @@ async function underLease(deps: SessionDeps, hold: Hold): Promise<SessionEnd> {
   const notes: ((mailbox: Mailbox) => Mailbox)[] = [];
   let saved: Cursor | undefined = mailbox.cursor[folder.name];
   let gone = false;
+  /** The folder's cursor was changed from outside while the session ran. */
+  let superseded = false;
   const save = () => {
     const cursor = nextCursor(start, listedNew, listedOlder, (uid) => settled.has(uid), olderExhausted);
     if (notes.length === 0 && saved && sameCursor(saved, cursor)) {
       return;
     }
     const pending = notes.splice(0);
-    const kept = settings.save((held) =>
-      withCursor(
-        pending.reduce((changed, note) => note(changed), held),
-        folder.name,
-        cursor,
-      ),
-    );
-    if (kept) {
-      saved = cursor;
-    } else {
+    let theirs = false;
+    const kept = settings.save((held) => {
+      const noted = pending.reduce((changed, note) => note(changed), held);
+      // The cursor is this session's to move only while it is the one the
+      // session last saw. A cursor that was changed meanwhile (the person
+      // asked for older mail, or for the skipped messages again) is a
+      // newer word: it stays, and the session ends.
+      const now = held.cursor[folder.name];
+      if (saved ? !now || !sameCursor(now, saved) : now !== undefined) {
+        theirs = true;
+        return noted;
+      }
+      return withCursor(noted, folder.name, cursor);
+    });
+    if (!kept) {
       // Another device disconnected the mailbox, or connected another one.
       gone = true;
+    } else if (theirs) {
+      superseded = true;
+    } else {
+      saved = cursor;
     }
   };
 
@@ -473,7 +489,7 @@ async function underLease(deps: SessionDeps, hold: Hold): Promise<SessionEnd> {
       done++;
       unsaved++;
       activity.update(done);
-      if (unsaved >= SAVE_EVERY && !gone) {
+      if (unsaved >= SAVE_EVERY && !gone && !superseded) {
         unsaved = 0;
         save();
       }
@@ -494,7 +510,7 @@ async function underLease(deps: SessionDeps, hold: Hold): Promise<SessionEnd> {
       while (inFlight.size >= MAIL_IN_FLIGHT) {
         await Promise.race(inFlight);
       }
-      if (early || gone || ended()) {
+      if (early || gone || superseded || ended()) {
         break;
       }
       if (!(await hold.sure())) {
@@ -519,8 +535,19 @@ async function underLease(deps: SessionDeps, hold: Hold): Promise<SessionEnd> {
     return { state: { kind: "off" }, more: false };
   }
   const cursor = saved ?? start;
-  const more = !cursor.done || listedNew.length >= SESSION_MAX || listed.some((message) => !settled.has(message.uid));
-  return { state: early ?? { kind: "idle", lastChecked: now(), kept }, more };
+  const more =
+    superseded ||
+    !cursor.done ||
+    listedNew.length >= SESSION_MAX ||
+    listed.some((message) => !settled.has(message.uid));
+  const idle: MailState = {
+    kind: "idle",
+    lastChecked: now(),
+    kept,
+    ...(more ? { more: true } : {}),
+    ...(signal.aborted ? { stopped: true } : {}),
+  };
+  return { state: early ?? idle, more };
 }
 
 /**
@@ -723,15 +750,32 @@ export interface MailShell extends Omit<MailNative, "secretStore" | "secretDelet
 }
 
 /**
+ * How connecting a mailbox ended. Where it failed, `state` says what the
+ * mail server or the shell said; `record` says that the account's settings
+ * did not take the mailbox (a record a newer version of the app wrote).
+ */
+export type ConnectSaid = { ok: true; mailbox: Mailbox } | { ok: false; state: MailState; record?: boolean };
+
+/**
  * Connects a mailbox: the password goes to the shell's keeping, the login
  * is checked, and only then the mailbox is kept in the account's settings
  * and watched. A refused login keeps nothing.
  */
 export async function connectMailbox(
-  deps: { native: MailNative; keep(mailbox: Mailbox): void; now?: () => number },
+  deps: {
+    native: MailNative;
+    keep(mailbox: Mailbox): void;
+    now?: () => number;
+    /**
+     * The mailbox is connected already and its password is typed again:
+     * the password stays in the shell's keeping unless the server itself
+     * refused it, so trouble with the network does not cost the password.
+     */
+    again?: boolean;
+  },
   draft: Mailbox,
   secret: string,
-): Promise<{ ok: true; mailbox: Mailbox } | { ok: false; state: MailState }> {
+): Promise<ConnectSaid> {
   const { native } = deps;
   let mailbox = draft;
   try {
@@ -755,13 +799,17 @@ export async function connectMailbox(
     // A record the settings do not take is not connected either.
     deps.keep(mailbox);
   } catch (caught) {
-    await native.secretDelete(draft.id).catch(() => {});
-    await native.close(draft.id).catch(() => {});
-    const state: MailState =
-      caught instanceof NativeMailError
-        ? stateOf(caught, (deps.now ?? Date.now)())
-        : { kind: "refused", reason: "unavailable" };
-    return { ok: false, state };
+    const refused =
+      caught instanceof NativeMailError && (caught.code === "login" || caught.code === "app-password");
+    if (!deps.again || refused) {
+      await native.secretDelete(draft.id).catch(() => {});
+      await native.close(draft.id).catch(() => {});
+    }
+    if (caught instanceof NativeMailError) {
+      return { ok: false, state: stateOf(caught, (deps.now ?? Date.now)()) };
+    }
+    // The account's settings did not take the record.
+    return { ok: false, state: { kind: "off" }, record: true };
   }
   await native.watch(mailbox.id).catch(() => {});
   return { ok: true, mailbox };
