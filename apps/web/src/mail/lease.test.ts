@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { acquireLease, LEASE_MS, OldServer, releaseLease } from "./lease";
+import { acquireLease, LEASE_MS, leaseDevice, OldServer, releaseLease } from "./lease";
 
 const NAME = "mail-00112233445566aa";
 const DEVICE = "device-one";
@@ -21,6 +21,37 @@ function answerWith(status: number, body?: unknown) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("leaseDevice", () => {
+  it("names this device the same way every time, in a form the server takes", () => {
+    const kept = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => kept.get(key) ?? null,
+      setItem: (key: string, value: string) => void kept.set(key, value),
+    });
+    const name = leaseDevice();
+    expect(name).toMatch(/^[0-9a-f]{16}$/);
+    expect(leaseDevice()).toBe(name);
+    expect([...kept.values()]).toEqual([name]);
+    // A stored name that is not one is replaced.
+    kept.set([...kept.keys()][0]!, "x".repeat(200));
+    expect(leaseDevice()).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it("still names the device for as long as the app runs where nothing can be stored", () => {
+    vi.stubGlobal("localStorage", {
+      getItem: () => {
+        throw new Error("no storage");
+      },
+      setItem: () => {
+        throw new Error("no storage");
+      },
+    });
+    const name = leaseDevice();
+    expect(name).toMatch(/^[0-9a-f]{16}$/);
+    expect(leaseDevice()).toBe(name);
+  });
 });
 
 describe("the mail lease", () => {

@@ -40,7 +40,11 @@ import { SaveConflictError, copyName } from "./conflict";
 import { analysisLanes, uploadLanes, withAnalysisSlot } from "./analysisslot";
 import { clearCache, loadCache, storeSyncRows } from "./cache";
 import { clearDecisions, decide, decided } from "./decisions";
-import { clearMail } from "./mail/mailbox";
+import { clearMail, MAIL_EVENT, mailEvents, type Mailbox } from "./mail/mailbox";
+import { acquireLease, leaseDevice, releaseLease } from "./mail/lease";
+import type { MailState } from "./mail/live";
+import { wireMail } from "./mail/wire";
+import { pullSettings } from "./settingsync";
 import { deletionProof } from "./accountdeletion";
 import { boundedRun, folderPlan, pathKey, type TreeFile } from "./uploader";
 import {
@@ -53,7 +57,7 @@ import {
 import { checkPin, KeyChangedError, pinKey, pinnedKey } from "./keypins";
 import { autoReleaseMatches, forgetAutoRelease } from "./autorelease";
 import { holdTransferLock, releaseTransferLock } from "./wakelock";
-import { importMail as runMailImport, type ImportReport } from "./mail/importer";
+import { importMail as runMailImport, mailIngest, type ImportReport, type ImportTarget } from "./mail/importer";
 import {
   analyzeFile,
   downloadAndDecrypt,
@@ -75,6 +79,17 @@ import {
   pickedSweep,
   type NativeOfflineEntry,
   nativeLocalVaultDelete,
+  nativeMailAvailable,
+  nativeMailClose,
+  nativeMailFetch,
+  nativeMailListNew,
+  nativeMailListOlder,
+  nativeMailOpen,
+  nativeMailSecretDelete,
+  nativeMailSecretStore,
+  nativeMailWatch,
+  onMailChanged,
+  onMailTick,
 } from "./native";
 import { invalidateStaleOffline, offlineStale, pinFileOffline } from "./offlinefiles";
 import {
@@ -457,6 +472,16 @@ interface StoreState {
   ensureFolderPath: (path: string[]) => Promise<string>;
   /** Imports .eml and .mbox files as email records and attachment files. */
   importMail: (sources: UploadSource[]) => Promise<ImportReport>;
+  /** What the fetch of the account's mailbox is doing on this device. */
+  mailLive: MailState;
+  /** Connects a mailbox: the password goes to the Keychain, the login is checked, then the mailbox is kept and fetched. */
+  connectMailbox: (draft: Mailbox, secret: string) => Promise<{ ok: true } | { ok: false; state: MailState }>;
+  /** The connected mailbox's password, typed on a device that does not keep it. */
+  retypeMailPassword: (secret: string) => Promise<{ ok: true } | { ok: false; state: MailState }>;
+  /** Disconnects the mailbox. The mail already kept stays. */
+  disconnectMailbox: () => Promise<void>;
+  fetchMailNow: () => void;
+  stopMailFetch: () => void;
   /** The owner's Retry: readings that failed three times start their count again. Answers how many. */
   retryFailedReadings: () => Promise<number>;
   /** Stores one new file in a folder, without an upload row; answers its id. */
@@ -1633,22 +1658,116 @@ export const useStore = create<StoreState>((set, get) => {
   /** Mail imports run one after another: each checks for duplicates
    * against what the last one stored. */
   let mailImports: Promise<unknown> = Promise.resolve();
+  /** The library, as the paths that store mail see it. */
+  const mailTarget: ImportTarget = {
+    files: () => get().files.values(),
+    ensureFolderPath: (path) => ensureFolderPath(path),
+    store: (file, folderId) => storeSource(file, folderId),
+    setMail: (id, mail) => patchFileMeta(id, { mail }),
+    begin: (job) => get().beginActivity(job),
+    update: (patch) => get().updateActivity(patch),
+    finish: (title, detail) => get().finishActivity("importing", title, detail),
+  };
   const importMailNow = async (sources: UploadSource[]): Promise<ImportReport> => {
     holdTransferLock();
     try {
-      return await runMailImport(sources, {
-        files: () => get().files.values(),
-        ensureFolderPath,
-        store: (file, folderId) => storeSource(file, folderId),
-        setMail: (id, mail) => patchFileMeta(id, { mail }),
-        begin: (job) => get().beginActivity(job),
-        update: (patch) => get().updateActivity(patch),
-        finish: (title, detail) => get().finishActivity("importing", title, detail),
-      });
+      return await runMailImport(sources, mailTarget);
     } finally {
       releaseTransferLock();
     }
   };
+
+  // The account's mailbox on this device. Reading one is the Mac app's;
+  // every other device says so and fetches nothing.
+  let mailCapable = false;
+  /** The account whose library came in step with the server since the app opened or unlocked. */
+  let mailReadyFor: string | undefined;
+  const mailWiring = wireMail({
+    shell: {
+      secretStore: nativeMailSecretStore,
+      secretDelete: nativeMailSecretDelete,
+      open: (mailbox) => nativeMailOpen(mailbox.id, mailbox.host, mailbox.port, mailbox.user, mailbox.kind),
+      watch: nativeMailWatch,
+      close: nativeMailClose,
+      listNew: nativeMailListNew,
+      listOlder: nativeMailListOlder,
+      fetch: nativeMailFetch,
+    },
+    available: () => mailCapable,
+    account: () => get().session?.email,
+    inStep: async () => {
+      await get().refresh();
+      const session = get().session;
+      if (session) {
+        // A stale cursor only lists again what the library already holds.
+        await pullSettings(session.email, session.masterKey).catch(() => {});
+      }
+    },
+    ingest: (folderPath) => mailIngest(mailTarget, folderPath),
+    // An import and a session run one after another: each checks for
+    // duplicates against what the last one stored.
+    serial: (run) => {
+      const next = mailImports.then(run);
+      mailImports = next.catch(() => {});
+      return next;
+    },
+    lease: {
+      acquire: (name) => acquireLease(name, leaseDevice()),
+      release: (name) => releaseLease(name, leaseDevice()),
+    },
+    activity: {
+      begin: (total) => {
+        holdTransferLock();
+        get().beginActivity({
+          kind: "fetching-mail",
+          title: "Fetching mail",
+          done: 0,
+          total,
+          failed: 0,
+          stop: () => mailWiring.stop(),
+        });
+        set({ mailLive: { kind: "fetching", done: 0, total } });
+      },
+      update: (done, title) => {
+        const job = get().activity.job;
+        if (job?.kind === "fetching-mail") {
+          get().updateActivity({ done, ...(title ? { current: title } : {}) });
+          set({ mailLive: { kind: "fetching", done, total: job.total } });
+        }
+      },
+      finish: (line) => {
+        releaseTransferLock();
+        if (line) {
+          get().finishActivity("fetching-mail", line);
+        } else if (get().activity.job?.kind === "fetching-mail") {
+          // Nothing worth a line: the job ends and leaves no entry.
+          set({ activity: { ...get().activity, job: null } });
+        }
+      },
+      // Without the library in step, what it holds cannot be told from what is new.
+      locked: () => get().session === null || !get().serverSynced,
+      online: () => typeof navigator === "undefined" || navigator.onLine !== false,
+    },
+    tell: (state) => set({ mailLive: state }),
+    now: () => Date.now(),
+  });
+  mailEvents.addEventListener(MAIL_EVENT, () => void mailWiring.recordChanged());
+  // Outside a window (and outside the shell) there is nothing to listen to.
+  if (typeof window !== "undefined") {
+    void onMailChanged((mailboxId) => mailWiring.changed(mailboxId)).catch(() => {});
+    void onMailTick((mailboxId) => mailWiring.tick(mailboxId)).catch(() => {});
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("online", () => mailWiring.online());
+    }
+    void nativeMailAvailable()
+      .then((can) => {
+        mailCapable = can;
+        if (can && mailReadyFor) {
+          mailWiring.ready();
+        }
+      })
+      .catch(() => {});
+  }
 
   /**
    * Stores one source in a folder through the same analysis and upload
@@ -1877,6 +1996,9 @@ export const useStore = create<StoreState>((set, get) => {
       removingVault = true;
       try {
         await clearCache(account).catch(() => {});
+        // The account's mailbox ends on this device, as at a sign-out.
+        await mailWiring.end().catch(() => {});
+        mailReadyFor = undefined;
         clearDecisions(account);
         clearMail(account);
         await nativeOfflineClear().catch(() => {});
@@ -1914,6 +2036,11 @@ export const useStore = create<StoreState>((set, get) => {
 
     logout: (reason) => {
       const account = get().session?.email;
+      // The account's mailbox ends on this device: its session stops, its
+      // lease is let go and its password leaves the Keychain. Asked for
+      // first, while the account can still reach the server.
+      void mailWiring.end();
+      mailReadyFor = undefined;
       if (account) {
         void clearCache(account);
       }
@@ -1950,6 +2077,9 @@ export const useStore = create<StoreState>((set, get) => {
     },
 
     lockVault: () => {
+      // A fetch ends after the message in hand, and starts again with the unlock.
+      mailWiring.stop();
+      mailReadyFor = undefined;
       moveCursor(0);
       suspendSession();
       // The offline store keeps its ciphertext through a lock: without
@@ -2085,6 +2215,12 @@ export const useStore = create<StoreState>((set, get) => {
         set({ synced: true, syncError: null });
       }
       moveCursor(response.seq);
+      // The library is in step with the server for the first time since
+      // the app opened or unlocked: the account's mailbox may be fetched.
+      if (mailReadyFor !== account) {
+        mailReadyFor = account;
+        mailWiring.ready();
+      }
       if (staleOffline.length > 0) {
         // Fire and forget: dropping stale copies and renewing pins is
         // background housekeeping, never something a sync waits on.
@@ -2984,6 +3120,19 @@ export const useStore = create<StoreState>((set, get) => {
       mailImports = run.catch(() => {});
       return run;
     },
+
+    mailLive: { kind: "off" },
+    connectMailbox: async (draft, secret) => {
+      const said = await mailWiring.connect(draft, secret);
+      return said.ok ? { ok: true } : said;
+    },
+    retypeMailPassword: async (secret) => {
+      const said = await mailWiring.retype(secret);
+      return said.ok ? { ok: true } : said;
+    },
+    disconnectMailbox: () => mailWiring.disconnect(),
+    fetchMailNow: () => mailWiring.fetchNow(),
+    stopMailFetch: () => mailWiring.stop(),
 
     // Album edits are metadata rewrites, one sealed write per file in one
     // request; a file already in (or out of) the album is left alone.

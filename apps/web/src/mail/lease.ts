@@ -23,6 +23,35 @@ export class OldServer extends Error {
   }
 }
 
+const DEVICE_KEY = "engram-device";
+let deviceForNow: string | undefined;
+
+/**
+ * This device's name for a lease: 16 random hex characters, made once and
+ * kept on the device. It says nothing about the device or the account.
+ * Where nothing can be stored, the name holds for as long as the app runs.
+ */
+export function leaseDevice(): string {
+  try {
+    const kept = localStorage.getItem(DEVICE_KEY);
+    if (kept && /^[0-9a-f]{16}$/.test(kept)) {
+      return kept;
+    }
+  } catch {
+    // No storage: the name below is for this run.
+  }
+  if (!deviceForNow) {
+    const bytes = crypto.getRandomValues(new Uint8Array(8));
+    deviceForNow = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  try {
+    localStorage.setItem(DEVICE_KEY, deviceForNow);
+  } catch {
+    // As above.
+  }
+  return deviceForNow;
+}
+
 /** Asks for the lease, or to keep it. `held` is false while another device holds it, until `until`. */
 export async function acquireLease(name: string, device: string): Promise<{ held: boolean; until: number }> {
   let answer: unknown;

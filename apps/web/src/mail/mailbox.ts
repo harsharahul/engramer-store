@@ -122,7 +122,7 @@ export function imapPreset(address: string, host: string, port: number, user: st
 }
 
 /** The lease a device holds while it fetches this mailbox. */
-export function leaseName(mailbox: Mailbox): string {
+export function leaseName(mailbox: Pick<Mailbox, "id">): string {
   return `mail-${mailbox.id}`;
 }
 
@@ -135,14 +135,28 @@ export function skipKey(uidValidity: number, uid: number): string {
   return `${uidValidity}:${uid}`;
 }
 
-/** Notes one more failed try for a message; the newest `MAIL_SKIPPED_MAX` are remembered. */
-export function withSkipped(mailbox: Mailbox, key: string, reason: string): Mailbox {
+/**
+ * Notes one more failed try for a message; the newest `MAIL_SKIPPED_MAX`
+ * are remembered. `atLeast` counts it as that many tries at once, for a
+ * message that another try would not help.
+ */
+export function withSkipped(mailbox: Mailbox, key: string, reason: string, atLeast = 0): Mailbox {
   // Cut once, so a long key still finds its own entry.
   const kept = key.slice(0, KEY_MAX);
   const before = mailbox.skipped.find((entry) => entry.key === kept);
-  const entry: Skipped = { key: kept, reason: reason.slice(0, REASON_MAX), tries: (before?.tries ?? 0) + 1 };
+  const tries = Math.max((before?.tries ?? 0) + 1, atLeast);
+  const entry: Skipped = { key: kept, reason: reason.slice(0, REASON_MAX), tries };
   const rest = mailbox.skipped.filter((other) => other.key !== kept);
   return { ...mailbox, skipped: [...rest, entry].slice(-MAIL_SKIPPED_MAX) };
+}
+
+/** Forgets a message's failed tries: it came through. The same record when there were none. */
+export function withoutSkipped(mailbox: Mailbox, key: string): Mailbox {
+  const kept = key.slice(0, KEY_MAX);
+  if (!mailbox.skipped.some((entry) => entry.key === kept)) {
+    return mailbox;
+  }
+  return { ...mailbox, skipped: mailbox.skipped.filter((entry) => entry.key !== kept) };
 }
 
 /** Fired after the device's record changed, by this device or by the account's settings. */
