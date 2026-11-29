@@ -67,6 +67,25 @@ export function stateSentence(state: MailState, time: (ms: number) => string = c
   return "";
 }
 
+const emails = (count: number) => (count === 1 ? "1 email" : `${count} emails`);
+
+/** The bell's line for a run of fetches, where it has something to say. */
+export function fetchedLine(kept: number, gaveUp: number): string | undefined {
+  if (kept > 0) {
+    return gaveUp > 0 ? `Fetched ${emails(kept)}, ${gaveUp} could not be fetched` : `Fetched ${emails(kept)}`;
+  }
+  return gaveUp > 0 ? `${emails(gaveUp)} could not be fetched` : undefined;
+}
+
+/**
+ * Whether Stop has a run to end: one is fetching, or goes on by itself
+ * within a minute. The scheduler plans that minute for exactly this state
+ * (idle, more mail left, not stopped).
+ */
+export function canStop(state: MailState): boolean {
+  return state.kind === "fetching" || (state.kind === "idle" && state.more === true && !state.stopped);
+}
+
 /** Whether typing the mailbox's password is the step the state asks for. */
 export function asksForPassword(state: MailState): boolean {
   return (

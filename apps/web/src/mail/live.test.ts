@@ -4,8 +4,10 @@ import type { ImportReport, Ingested, MailIngest, MessageOrigin } from "./import
 import { MESSAGE_MAX } from "./importer";
 import { OldServer } from "./lease";
 import {
+  CHECK_EVERY_TICKS,
   connectMailbox,
   endMailbox,
+  fetchRun,
   MAIL_RANGE,
   mailScheduler,
   runMailSession,
@@ -14,9 +16,12 @@ import {
   type MailNative,
   type MailState,
   type MailTransport,
+  type RunPort,
+  type SessionCounts,
   type SessionEnd,
 } from "./live";
 import { icloudPreset, imapPreset, skipKey, withSkipped, type Mailbox } from "./mailbox";
+import { fetchedLine } from "./states";
 import { SESSION_MAX, TRIES_MAX } from "./worklist";
 
 const NOW = 1_784_256_265_000;
@@ -182,7 +187,8 @@ function setup(mailbox: Mailbox | undefined = imapPreset("sam@example.com", "ima
       activity.said.push(`update ${done}${title ? ` ${title}` : ""}`);
       activity.onUpdate(done);
     },
-    finish: (line?: string) => void activity.said.push(`finish ${line ?? ""}`.trim()),
+    finish: (counts: SessionCounts) =>
+      void activity.said.push(`finish ${fetchedLine(counts.kept, counts.gaveUp) ?? ""}`.trim()),
     locked: () => activity.isLocked,
     online: () => activity.isOnline,
   };
@@ -786,15 +792,19 @@ describe("mailScheduler", () => {
       told: [] as MailState[],
       gate: undefined as Promise<void> | undefined,
       aborted: 0,
+      /** Runs of sessions that ended. */
+      ended: 0,
     };
     const scheduler = mailScheduler({
       async session(signal) {
         run.count++;
         signal.addEventListener("abort", () => run.aborted++);
         await run.gate;
-        return ends.shift() ?? idle;
+        const end = ends.shift() ?? idle;
+        return signal.aborted && end.state.kind === "idle" ? { ...end, state: { ...end.state, stopped: true } } : end;
       },
       tell: (state) => void run.told.push(state),
+      ended: () => void run.ended++,
       now: () => clock.now,
     });
     const ticks = async (count: number) => {
@@ -936,6 +946,154 @@ describe("mailScheduler", () => {
     open();
     await t.scheduler.settled();
     expect(t.run.count).toBe(1);
+  });
+
+  const backlog: SessionEnd = { state: { kind: "idle", lastChecked: NOW, kept: 500, more: true }, more: true };
+
+  it("a session that another follows at once says nothing in between, and the run ends once", async () => {
+    const t = scheduled();
+    let open: () => void = () => {};
+    t.run.gate = new Promise<void>((resolve) => (open = resolve));
+    t.scheduler.trigger("open");
+    // New mail while the session runs: the next one follows at once.
+    t.scheduler.trigger("changed");
+    t.run.gate = undefined;
+    open();
+    await t.scheduler.settled();
+    expect(t.run.count).toBe(2);
+    expect(t.run.told).toEqual([t.idle.state]);
+    expect(t.run.ended).toBe(1);
+  });
+
+  it("a backlog run stays open across the minute, and ends when nothing is left", async () => {
+    const t = scheduled([backlog, backlog]);
+    t.scheduler.trigger("open");
+    await t.scheduler.settled();
+    // The backlog is said as it is: the fetch goes on within a minute.
+    expect(t.run.told).toEqual([backlog.state]);
+    expect(t.run.ended).toBe(0);
+    await t.ticks(1);
+    expect(t.run.count).toBe(2);
+    expect(t.run.ended).toBe(0);
+    await t.ticks(1);
+    expect(t.run.count).toBe(3);
+    expect(t.run.told.at(-1)).toEqual(t.idle.state);
+    expect(t.run.ended).toBe(1);
+  });
+
+  it("Stop between two parts of a run ends it: nothing starts by the minute, the state says stopped", async () => {
+    const t = scheduled([backlog]);
+    t.scheduler.trigger("open");
+    await t.scheduler.settled();
+    t.scheduler.stop();
+    expect(t.run.told.at(-1)).toEqual({ ...backlog.state, stopped: true });
+    expect(t.run.ended).toBe(1);
+    await t.ticks(CHECK_EVERY_TICKS - 1);
+    expect(t.run.count).toBe(1);
+    // The clock's check goes on.
+    await t.ticks(1);
+    expect(t.run.count).toBe(2);
+    // Stop with no run open says nothing and ends nothing.
+    const quiet = scheduled();
+    quiet.scheduler.stop();
+    expect(quiet.run.told).toEqual([]);
+    expect(quiet.run.ended).toBe(0);
+  });
+
+  it("Stop during a session of a run ends the run once, as stopped", async () => {
+    const t = scheduled([backlog, backlog]);
+    t.scheduler.trigger("open");
+    await t.scheduler.settled();
+    let open: () => void = () => {};
+    t.run.gate = new Promise<void>((resolve) => (open = resolve));
+    await t.ticks(0);
+    t.scheduler.tick();
+    t.scheduler.stop();
+    t.run.gate = undefined;
+    open();
+    await t.scheduler.settled();
+    expect(t.run.count).toBe(2);
+    expect(t.run.told.at(-1)).toEqual({ ...backlog.state, stopped: true });
+    expect(t.run.ended).toBe(1);
+    await t.ticks(1);
+    expect(t.run.count).toBe(2);
+  });
+
+  it("a run that meets trouble ends there and says so", async () => {
+    const offline: SessionEnd = { state: { kind: "waiting", reason: "offline" }, more: false };
+    const t = scheduled([backlog, offline]);
+    t.scheduler.trigger("open");
+    await t.scheduler.settled();
+    await t.ticks(1);
+    expect(t.run.told).toEqual([backlog.state, offline.state]);
+    expect(t.run.ended).toBe(1);
+    // Trouble after new mail came in: told at once too.
+    const refused: SessionEnd = { state: { kind: "refused", reason: "login" }, more: false };
+    const u = scheduled([t.idle, refused]);
+    let open: () => void = () => {};
+    u.run.gate = new Promise<void>((resolve) => (open = resolve));
+    u.scheduler.trigger("open");
+    u.scheduler.trigger("changed");
+    u.run.gate = undefined;
+    open();
+    await u.scheduler.settled();
+    expect(u.run.told).toEqual([refused.state]);
+    expect(u.run.ended).toBe(1);
+  });
+});
+
+describe("fetchRun", () => {
+  function outer() {
+    const said: string[] = [];
+    const port: RunPort = {
+      begin: (total) => void said.push(`begin ${total}`),
+      update: (done, total, title) => void said.push(`update ${done}/${total}${title ? ` ${title}` : ""}`),
+      finish: (counts) => void said.push(`finish ${counts.kept} ${counts.gaveUp}`),
+      locked: () => false,
+      online: () => true,
+    };
+    return { said, port };
+  }
+
+  it("counts the sessions of a run as one job", () => {
+    const o = outer();
+    const run = fetchRun(o.port);
+    run.session.begin(3);
+    run.session.update(1);
+    run.session.update(3, "Hello");
+    run.session.finish({ kept: 3, gaveUp: 0 });
+    run.session.begin(2);
+    run.session.update(1);
+    run.session.update(2);
+    run.session.finish({ kept: 1, gaveUp: 1 });
+    expect(o.said.filter((line) => line.startsWith("finish"))).toEqual([]);
+    run.ended();
+    expect(o.said).toEqual(["begin 3", "update 1/3", "update 3/3 Hello", "update 3/5", "update 4/5", "update 5/5", "finish 4 1"]);
+  });
+
+  it("a session that ends early counts what it did", () => {
+    const o = outer();
+    const run = fetchRun(o.port);
+    run.session.begin(3);
+    run.session.update(1);
+    run.session.finish({ kept: 1, gaveUp: 0 });
+    run.session.begin(2);
+    expect(o.said.at(-1)).toBe("update 1/3");
+  });
+
+  it("a run with no work leaves no job, and a run after a run starts again from nothing", () => {
+    const o = outer();
+    const run = fetchRun(o.port);
+    run.ended();
+    expect(o.said).toEqual([]);
+    run.session.begin(2);
+    run.session.update(2);
+    run.session.finish({ kept: 2, gaveUp: 0 });
+    run.ended();
+    run.session.begin(4);
+    expect(o.said).toEqual(["begin 2", "update 2/2", "finish 2 0", "begin 4"]);
+    expect(run.session.locked()).toBe(false);
+    expect(run.session.online()).toBe(true);
   });
 });
 

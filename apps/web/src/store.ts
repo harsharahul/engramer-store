@@ -44,6 +44,7 @@ import { clearMail, MAIL_EVENT, mailEvents, type Mailbox } from "./mail/mailbox"
 import { acquireLease, leaseDevice, releaseLease } from "./mail/lease";
 import type { MailState } from "./mail/live";
 import { accountSecrets } from "./mail/secret";
+import { fetchedLine } from "./mail/states";
 import { wireMail } from "./mail/wire";
 import { forgetSettings, pullSettings } from "./settingsync";
 import { deletionProof } from "./accountdeletion";
@@ -1747,8 +1748,9 @@ export const useStore = create<StoreState>((set, get) => {
           set({ mailLive: { kind: "fetching", done, total: job.total } });
         }
       },
-      finish: (line) => {
+      finish: (counts) => {
         releaseTransferLock();
+        const line = fetchedLine(counts.kept, counts.gaveUp);
         if (line) {
           get().finishActivity("fetching-mail", line);
         } else if (get().activity.job?.kind === "fetching-mail") {
