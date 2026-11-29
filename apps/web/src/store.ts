@@ -482,6 +482,12 @@ interface StoreState {
   disconnectMailbox: () => Promise<void>;
   fetchMailNow: () => void;
   stopMailFetch: () => void;
+  /** A year more of the mailbox's history. */
+  fetchOlderMail: () => void;
+  /** Tries the messages that were given up on again. */
+  retrySkippedMail: () => void;
+  /** Empties the list of messages that were given up on. */
+  dismissSkippedMail: () => void;
   /** The owner's Retry: readings that failed three times start their count again. Answers how many. */
   retryFailedReadings: () => Promise<number>;
   /** Stores one new file in a folder, without an upload row; answers its id. */
@@ -3133,6 +3139,9 @@ export const useStore = create<StoreState>((set, get) => {
     disconnectMailbox: () => mailWiring.disconnect(),
     fetchMailNow: () => mailWiring.fetchNow(),
     stopMailFetch: () => mailWiring.stop(),
+    fetchOlderMail: () => mailWiring.older(),
+    retrySkippedMail: () => mailWiring.retrySkipped(),
+    dismissSkippedMail: () => mailWiring.dismissSkipped(),
 
     // Album edits are metadata rewrites, one sealed write per file in one
     // request; a file already in (or out of) the album is left alone.

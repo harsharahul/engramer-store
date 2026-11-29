@@ -2,7 +2,16 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { NativeMailError, type MailFolder, type MailListed } from "../native";
 import type { ImportReport, Ingested, MailIngest } from "./importer";
 import type { MailState } from "./live";
-import { clearMail, connectMail, disconnectMail, imapPreset, loadMail, mailboxOf, type Mailbox } from "./mailbox";
+import {
+  clearMail,
+  connectMail,
+  disconnectMail,
+  imapPreset,
+  loadMail,
+  mailboxOf,
+  saveProgress,
+  type Mailbox,
+} from "./mailbox";
 import { wireMail } from "./wire";
 
 const NOW = 1_784_256_265_000;
@@ -53,7 +62,11 @@ function rig() {
     watch: async (id: string) => void shell.calls.push(`watch ${id}`),
     close: async (id: string) => void shell.calls.push(`close ${id}`),
     listNew: async (_id: string, after: number) => shell.mail.filter((message) => message.uid > after),
-    listOlder: async (_id: string, before: number) => shell.mail.filter((message) => message.uid < before).reverse(),
+    olderAsked: [] as { before: number; sinceMs: number }[],
+    async listOlder(_id: string, before: number, sinceMs: number) {
+      shell.olderAsked.push({ before, sinceMs });
+      return shell.mail.filter((message) => message.uid < before).reverse();
+    },
     async fetch(_id: string, uid: number, offset: number) {
       const raw = new TextEncoder().encode(`Message-ID: <m${uid}@example.com>\r\n\r\nbody`);
       return raw.slice(offset);
@@ -304,6 +317,62 @@ describe("wireMail", () => {
     expect(ended).toBe(true);
     // The session that was in hand stored nothing after the sign-out began.
     expect(t.library.keys.size).toBe(0);
+  });
+
+  it("fetches a year more of older mail on request: the window moves back and the history opens again", async () => {
+    const t = rig();
+    const mailbox = draft();
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    // The history inside the first year is done.
+    saveProgress(
+      ACCOUNT,
+      mailbox.id,
+      (held) => ({ ...held, cursor: { INBOX: { uidValidity: 7, newestUid: 40, oldestUid: 9, done: true } } }),
+      NOW,
+    );
+    const sessions = () => t.state.leases.filter((line) => line.startsWith("acquire")).length;
+    const before = sessions();
+    t.wiring.older();
+    await t.wiring.settled();
+    const held = mailboxOf(loadMail(ACCOUNT))!;
+    expect(held.windowDays).toBe(730);
+    // The cursor stays where it was: only what lies below it is listed.
+    expect(held.cursor.INBOX).toMatchObject({ newestUid: 40, oldestUid: 9 });
+    expect(sessions()).toBe(before + 1);
+    // It ran with the history open: the session listed below the cursor and found the end again.
+    expect(held.cursor.INBOX!.done).toBe(true);
+    expect(t.shell.olderAsked.at(-1)).toEqual({ before: 9, sinceMs: NOW - 730 * 86_400_000 });
+  });
+
+  it("tries skipped messages again on request: the list is emptied and the history is walked again", async () => {
+    const t = rig();
+    const mailbox = draft();
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    saveProgress(
+      ACCOUNT,
+      mailbox.id,
+      (held) => ({
+        ...held,
+        skipped: [{ key: "7:12", reason: "protocol", tries: 3 }],
+        cursor: { INBOX: { uidValidity: 7, newestUid: 40, oldestUid: 9, done: true } },
+      }),
+      NOW,
+    );
+    t.wiring.retrySkipped();
+    await t.wiring.settled();
+    const held = mailboxOf(loadMail(ACCOUNT))!;
+    expect(held.skipped).toEqual([]);
+    // Everything at or below the newest message was listed again; what the library holds was not fetched.
+    expect(t.shell.olderAsked.at(-1)?.before).toBe(41);
+    // Dismissing only empties the list.
+    saveProgress(ACCOUNT, mailbox.id, (kept) => ({ ...kept, skipped: [{ key: "7:13", reason: "too-large", tries: 3 }] }), NOW);
+    const asked = t.shell.olderAsked.length;
+    t.wiring.dismissSkipped();
+    await t.wiring.settled();
+    expect(mailboxOf(loadMail(ACCOUNT))!.skipped).toEqual([]);
+    expect(t.shell.olderAsked.length).toBe(asked);
   });
 
   it("does not fetch on a device that cannot read mail, and says so", async () => {
