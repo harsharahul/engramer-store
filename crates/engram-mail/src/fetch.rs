@@ -191,7 +191,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Session<S> {
             let mut listed = self.describe(&ascending).await?;
             listed.retain(|message| message.internal_date_ms >= since_ms);
             if !listed.is_empty() {
-                listed.sort_by(|a, b| b.uid.cmp(&a.uid));
+                listed.sort_by_key(|message| std::cmp::Reverse(message.uid));
                 return Ok(listed);
             }
         }
