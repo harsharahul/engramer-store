@@ -353,6 +353,13 @@ export const COMMON_SCHEMA = `
       until_ms BIGINT NOT NULL,
       PRIMARY KEY (user_id, name)
     );
+    CREATE TABLE IF NOT EXISTS secrets (
+      user_id BIGINT NOT NULL REFERENCES users(id),
+      name TEXT NOT NULL,
+      blob TEXT NOT NULL,
+      updated_ms BIGINT NOT NULL,
+      PRIMARY KEY (user_id, name)
+    );
     CREATE TABLE IF NOT EXISTS invites (
       token TEXT PRIMARY KEY,
       created_by BIGINT NOT NULL REFERENCES users(id),

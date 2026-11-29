@@ -26,6 +26,7 @@ import { registerCollabRoutes } from "./routes/collab.js";
 import { registerChannelRoutes } from "./routes/channel.js";
 import { registerEventsRoutes } from "./routes/events.js";
 import { registerLeaseRoutes } from "./routes/leases.js";
+import { registerSecretRoutes } from "./routes/secrets.js";
 import { InProcessHub, PgNotifyHub, type ChannelHub } from "./collabhub.js";
 import { SeqEvents } from "./events.js";
 import { InProcessBus, PgBus, type Bus } from "./bus.js";
@@ -449,6 +450,7 @@ export async function buildApp(overrides: ConfigOverrides = {}): Promise<Fastify
   registerRequestRoutes(app);
   registerCollabRoutes(app);
   registerLeaseRoutes(app);
+  registerSecretRoutes(app);
   if (config.collabRelay) {
     registerChannelRoutes(app);
   }
