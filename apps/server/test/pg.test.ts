@@ -476,15 +476,24 @@ describe.skipIf(!adminUrl)("postgres metadata backend", () => {
     const started = new Promise<void>((resolve) => {
       secondStarted = resolve;
     });
+    let firstClaimed: () => void = () => {};
+    const claimed = new Promise<void>((resolve) => {
+      firstClaimed = resolve;
+    });
     const first = app.db.tx(async (t) => {
-      const claimed = await claimGeneration(t, fileId, 3, 1);
+      const held = await claimGeneration(t, fileId, 3, 1);
+      firstClaimed();
       // Hold the row until the second writer is waiting on it.
       await started;
       await new Promise((resolve) => setTimeout(resolve, 200));
       await t.run("UPDATE files SET generation = 4 WHERE id = ?", fileId);
-      return claimed;
+      return held;
     });
     const second = app.db.tx(async (t) => {
+      // The second writer claims only once the first holds the row. A
+      // claim alone moves nothing, so a second writer that ran to its end
+      // before the first one claimed would find generation 3 as well.
+      await claimed;
       secondStarted();
       return claimGeneration(t, fileId, 3, 1);
     });
