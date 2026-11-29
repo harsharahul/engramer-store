@@ -111,6 +111,12 @@ jobs:
       - run: cargo fmt -p engram-local -- --check
       - run: cargo clippy -p engram-local --all-targets -- -D warnings
       - run: cargo test -p engram-local
+      - run: cargo fmt -p engram-mail -- --check
+      - name: The mail reader builds without its test dependencies
+        run: cargo check -p engram-mail --lib
+      - run: cargo clippy -p engram-mail --all-targets -- -D warnings
+      - name: The mail reader against a scripted server
+        run: cargo test -p engram-mail
       - run: cargo build -p engram-local
       - name: Conformance suite against the on-device backend
         run: pnpm --filter @engramer/server test:conformance
