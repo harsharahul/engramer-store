@@ -228,6 +228,58 @@ describe("pull and push", () => {
     expect(rig.puts).toHaveLength(1);
   });
 
+  /** A settings blob another device pushed, as the server holds it. */
+  const sealedBy = async (key: Uint8Array, values: Partial<SyncedSettings>, updatedAt: number) => {
+    const { secretBoxSeal } = await import("@engramer/crypto");
+    const plain = new TextEncoder().encode(JSON.stringify({ ...snapshotSettings(), ...values }));
+    return { blob: JSON.stringify(secretBoxSeal(plain, key)), updatedAt };
+  };
+  const pushedSettings = (key: Uint8Array, index: number) =>
+    JSON.parse(new TextDecoder().decode(secretBoxOpen(JSON.parse(rig.puts[index]!), key))) as SyncedSettings;
+
+  it("carries the account's mailbox, and holds none for a device that has no account in hand", async () => {
+    const { gmailPreset, saveMail, loadMail } = await import("./mail/mailbox");
+    saveMail(account, gmailPreset("sam@example.com", 1_000), 1_000);
+    expect(snapshotSettings(account).mail).toEqual(loadMail(account));
+    expect(snapshotSettings().mail).toBeUndefined();
+    expect(snapshotSettings("nobody@example.com").mail).toBeUndefined();
+  });
+
+  it("takes a mailbox another device connected, with nothing to send back", async () => {
+    const { gmailPreset, loadMail } = await import("./mail/mailbox");
+    const key = generateKey();
+    const mail = { changedAt: 5_000, mailbox: gmailPreset("sam@example.com", 5_000) };
+    rig.remote = await sealedBy(key, { mail }, 50);
+    await pullSettings(account, key);
+    expect(loadMail(account)).toEqual(mail);
+    expect(rig.puts).toHaveLength(0);
+  });
+
+  it("settings an older build wrote, with no word on mail, leave the mailbox, and it goes back up once", async () => {
+    const { gmailPreset, saveMail, loadMail } = await import("./mail/mailbox");
+    const key = generateKey();
+    const mailbox = gmailPreset("sam@example.com", 1_000);
+    saveMail(account, mailbox, 1_000);
+    rig.remote = await sealedBy(key, {}, 50);
+    await pullSettings(account, key);
+    expect(loadMail(account)!.mailbox).toEqual(mailbox);
+    expect(rig.puts).toHaveLength(1);
+    expect(pushedSettings(key, 0).mail).toEqual({ changedAt: 1_000, mailbox });
+    // Pulling what it just pushed is quiet.
+    await pullSettings(account, key);
+    expect(rig.puts).toHaveLength(1);
+  });
+
+  it("a disconnect made on another device removes the mailbox here", async () => {
+    const { gmailPreset, saveMail, loadMail } = await import("./mail/mailbox");
+    const key = generateKey();
+    saveMail(account, gmailPreset("sam@example.com", 1_000), 1_000);
+    rig.remote = await sealedBy(key, { mail: { changedAt: 9_000, mailbox: null } }, 50);
+    await pullSettings(account, key);
+    expect(loadMail(account)).toEqual({ changedAt: 9_000, mailbox: null });
+    expect(rig.puts).toHaveLength(0);
+  });
+
   it("announces an applied change so open views re-read their switches", async () => {
     const key = generateKey();
     setOcrEnabled(true);
