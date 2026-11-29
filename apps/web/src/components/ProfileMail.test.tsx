@@ -121,8 +121,15 @@ describe("ProfileMail", () => {
 
   it("takes a server, a port and a user for another provider, and keeps its password as it was typed", async () => {
     await show();
+    // The provider is a list the stylesheet draws like every other field;
+    // a native radio button is stretched to the full width by the input rule.
+    expect(container.querySelector('input[type="radio"]')).toBeNull();
+    const provider = container.querySelector<HTMLSelectElement>('select[name="mail-kind"]')!;
+    expect([...provider.options].map((option) => option.textContent)).toEqual(["Gmail", "iCloud", "Other"]);
+    const setValue = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
     await act(async () => {
-      container.querySelector<HTMLInputElement>('input[name="mail-kind"][value="imap"]')!.click();
+      setValue.call(provider, "imap");
+      provider.dispatchEvent(new Event("change", { bubbles: true }));
     });
     type("mail-address", "sam@example.com");
     type("mail-host", "mail.example.com");
