@@ -708,6 +708,180 @@ mod mac {
             assert!(state.admit("ffeeddccbbaa9988", other, opened()).is_ok());
         }
 
+        /// A connection to the mail server of `tools/mailbox/start.sh`, which
+        /// shows a certificate made for the run: the test trusts that one
+        /// certificate, and checks the server's name against it as always.
+        async fn live_stream(run: &std::path::Path, port: u16) -> Stream {
+            let pem = std::fs::read(run.join("cert.pem")).expect("the run's certificate");
+            let root = native_tls::Certificate::from_pem(&pem).expect("a certificate");
+            let connector = native_tls::TlsConnector::builder()
+                .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
+                .add_root_certificate(root)
+                .build()
+                .expect("a connector");
+            let socket = TcpStream::connect(("localhost", port))
+                .await
+                .expect("the mail server is up");
+            TlsConnector::from(connector)
+                .connect("localhost", socket)
+                .await
+                .expect("TLS with the run's certificate")
+        }
+
+        /// All of a message, fetched in ranges of `range` bytes.
+        async fn whole(session: &mut Session<Stream>, uid: u32, range: u32) -> Vec<u8> {
+            let mut joined = Vec::new();
+            loop {
+                let part = session
+                    .fetch_range(uid, joined.len() as u32, range)
+                    .await
+                    .expect("a range");
+                let last = (part.len() as u32) < range;
+                joined.extend_from_slice(&part);
+                if last {
+                    return joined;
+                }
+            }
+        }
+
+        /// Reads the synthetic mailbox of `tools/mailbox` from a real IMAP
+        /// server over real TLS, with the reader the commands use.
+        ///
+        /// ```sh
+        /// tools/mailbox/start.sh
+        /// ENGRAM_MAILBOX_RUN=$PWD/tools/mailbox/.run \
+        ///   cargo test -p engram-store-desktop --lib live_mailbox -- --ignored --nocapture
+        /// ```
+        #[tokio::test]
+        #[ignore = "needs the mail server of tools/mailbox/start.sh"]
+        async fn live_mailbox_is_read_like_the_scripted_one() {
+            let run = std::path::PathBuf::from(
+                std::env::var("ENGRAM_MAILBOX_RUN").expect("ENGRAM_MAILBOX_RUN names the run"),
+            );
+            let read = |name: &str| {
+                std::fs::read_to_string(run.join(name))
+                    .unwrap_or_else(|_| panic!("the run's {name}"))
+                    .trim()
+                    .to_string()
+            };
+            let (user, secret) = (read("user"), read("password"));
+            let port: u16 = read("port").parse().expect("a port");
+
+            // A wrong password is a refused login, and not a lost connection.
+            let wrong = Login {
+                user: &user,
+                secret: "not-the-password",
+            };
+            assert_eq!(
+                Session::open(live_stream(&run, port).await, wrong)
+                    .await
+                    .err(),
+                Some(MailError::LoginRefused {
+                    needs_app_password: false
+                })
+            );
+
+            let login = Login {
+                user: &user,
+                secret: &secret,
+            };
+            let mut session = Session::open(live_stream(&run, port).await, login)
+                .await
+                .expect("logs in");
+            assert!(!session.is_gmail());
+            assert_eq!(session.all_mail().await, Ok(None));
+            assert_eq!(
+                session.examine("No Such Folder").await.err(),
+                Some(MailError::NoSuchFolder("No Such Folder".into()))
+            );
+            let folder = session.examine(INBOX).await.expect("opens the inbox");
+            assert!(folder.exists >= 150, "{} messages", folder.exists);
+            assert!(folder.uid_next > folder.exists);
+
+            // The last 12 months, newest first; some of the mailbox is older.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock")
+                .as_millis() as i64;
+            let since = now_ms - 365 * 86_400_000;
+            let listed = session
+                .list_older(folder.uid_next, since, 500)
+                .await
+                .expect("lists");
+            assert!(listed.len() > 100 && (listed.len() as u32) < folder.exists);
+            assert!(listed.windows(2).all(|pair| pair[0].uid > pair[1].uid));
+            assert!(listed
+                .iter()
+                .all(|message| message.internal_date_ms >= since && message.size > 0));
+            assert!(listed.iter().all(|message| message.message_id.is_some()));
+
+            // A message that does not fit one range joins to the same bytes
+            // whatever the ranges, and to the size the listing states.
+            let large = listed
+                .iter()
+                .max_by_key(|message| message.size)
+                .expect("a message");
+            assert!(large.size > engram_mail::RANGE_MAX);
+            let bytes = whole(&mut session, large.uid, engram_mail::RANGE_MAX).await;
+            assert_eq!(bytes.len() as u32, large.size);
+            let again = whole(&mut session, large.uid, 5 * 1024 * 1024 + 7).await;
+            assert!(bytes == again, "the ranges do not join to the same bytes");
+            let head = String::from_utf8_lossy(&bytes[..2048]).into_owned();
+            assert!(head.contains(large.message_id.as_deref().expect("its id")));
+            assert_eq!(
+                session.fetch_range(large.uid, large.size, 100).await,
+                Ok(Vec::new())
+            );
+            assert_eq!(
+                session.fetch_range(folder.uid_next + 1000, 0, 100).await,
+                Err(MailError::NoSuchMessage)
+            );
+
+            // New mail is announced to a connection that waits, and is then
+            // listed above the cursor.
+            let mut watch = Session::open(live_stream(&run, port).await, login)
+                .await
+                .expect("logs in");
+            watch.examine(INBOX).await.expect("opens the inbox");
+            let stop = Notify::new();
+            let deliver = run.parent().expect("tools/mailbox").join("deliver.sh");
+            let started = std::time::Instant::now();
+            let (waited, delivered) = tokio::time::timeout(Duration::from_secs(90), async {
+                tokio::join!(wait_for_mail(&mut watch, &stop), async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::task::spawn_blocking(move || {
+                        std::process::Command::new(deliver)
+                            .arg("A live check")
+                            .output()
+                    })
+                    .await
+                })
+            })
+            .await
+            .expect("new mail is announced within 90 s");
+            assert!(delivered.expect("ran").expect("delivered").status.success());
+            assert_eq!(waited, Ok(Waited::NewMail));
+            eprintln!(
+                "new mail was announced {:?} after the wait began",
+                started.elapsed()
+            );
+            let new = session
+                .list_new(folder.uid_next - 1, 10)
+                .await
+                .expect("lists");
+            assert_eq!(new.len(), 1);
+            assert!(new[0]
+                .message_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("<delivered-")));
+            assert_eq!(new[0].uid, folder.uid_next);
+
+            // A wait that is told to stop ends, and the connection goes on.
+            stop.notify_one();
+            assert_eq!(wait_for_mail(&mut watch, &stop).await, Ok(Waited::Stopped));
+            watch.examine(INBOX).await.expect("the connection goes on");
+        }
+
         #[test]
         fn opening_again_ends_the_mailbox_that_was_open() {
             const ID: &str = "00112233445566aa";
