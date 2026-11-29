@@ -23,12 +23,17 @@ if [ ! -f "$run/password" ]; then
   (umask 077 && openssl rand -hex 12 >"$run/password")
 fi
 if [ ! -f "$run/cert.pem" ]; then
-  # For localhost only, 30 days. The key is readable in the container,
-  # which runs the server as a user of its own.
+  # A certificate for this server on localhost, 30 days, and for nothing
+  # else: it is not a certificate authority, so trusting it cannot vouch
+  # for any other name. Its name says what it is, so it is found again.
+  # The key is read in the container by the server's own user; the
+  # directory that holds it is closed to other users of this computer.
   openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
-    -subj "/CN=localhost" \
-    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+    -subj "/CN=Engram mailbox check" \
+    -addext "basicConstraints=critical,CA:FALSE" \
+    -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
     -addext "extendedKeyUsage=serverAuth" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
     -keyout "$run/key.pem" -out "$run/cert.pem" 2>/dev/null
   chmod 644 "$run/key.pem" "$run/cert.pem"
 fi

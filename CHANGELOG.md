@@ -6,8 +6,9 @@ All notable changes to Engram Store are documented here, following
 ## [Unreleased]
 
 ### Added
-- **The Mac app fetches a mailbox by itself.** Connect Gmail, iCloud or any
-  IMAP mailbox in Profile, under Mail, with an app password. New mail is
+- **The Mac app fetches a mailbox by itself.** Connect Gmail or iCloud with
+  an app password, or another mailbox by its IMAP server (TLS on its own
+  port, 993 by default), in Profile, under Mail. New mail is
   fetched as it arrives, and the last 12 months of history follow, newest
   first; "Fetch a year more" goes further back. Each
   message is stored like an imported one, so its bookings, bills and
@@ -19,7 +20,7 @@ All notable changes to Engram Store are documented here, following
   disconnecting delete it.
 - **A fetch you can see and stop.** The bell shows the count and Stop.
   Profile says in one sentence what the fetch is doing, with Fetch mail
-  now and Disconnect, and names any message that could not be fetched with
+  now and Disconnect, and counts the messages that could not be fetched by
   what went wrong. The command palette offers "Connect a mailbox" and
   "Fetch mail now" on the Mac app. Other devices show the fetched mail and
   say that the Mac app fetches it.

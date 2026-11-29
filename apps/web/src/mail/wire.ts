@@ -192,8 +192,13 @@ export function wireMail(ports: WirePorts): MailWiring {
     cursor: Object.fromEntries(Object.entries(mailbox.cursor).map(([folder, cursor]) => [folder, apply(cursor)])),
   });
 
-  const keepSecret = async (mailbox: Mailbox, secret: string, keep: (mailbox: Mailbox) => void) => {
-    const said = await connectMailbox({ native: shell, keep, now: ports.now }, mailbox, secret);
+  const keepSecret = async (
+    mailbox: Mailbox,
+    secret: string,
+    keep: (mailbox: Mailbox) => void,
+    again = false,
+  ) => {
+    const said = await connectMailbox({ native: shell, keep, now: ports.now, again }, mailbox, secret);
     if (said.ok) {
       await recordChanged();
       scheduler.trigger("manual");
@@ -233,11 +238,16 @@ export function wireMail(ports: WirePorts): MailWiring {
       }
       // The record stays as it is; a login under another name is kept with it.
       const account = ports.account();
-      return keepSecret(mine, secret, (mailbox) => {
-        if (account && mailbox.user !== mine.user) {
-          saveProgress(account, mine.id, (kept) => ({ ...kept, user: mailbox.user }), ports.now());
-        }
-      });
+      return keepSecret(
+        mine,
+        secret,
+        (mailbox) => {
+          if (account && mailbox.user !== mine.user) {
+            saveProgress(account, mine.id, (kept) => ({ ...kept, user: mailbox.user }), ports.now());
+          }
+        },
+        true,
+      );
     },
     async disconnect() {
       const account = ports.account();
@@ -249,11 +259,15 @@ export function wireMail(ports: WirePorts): MailWiring {
     },
     fetchNow: () => scheduler.trigger("manual"),
     older() {
-      // The window moves back a year, and the history below the cursor is
-      // open again. The cursor stays: what was fetched is not listed again.
+      // The window moves back a year, and the history is walked again
+      // from the newest message down. Only below the old end would not do:
+      // a message with an old day and a high UID (mail that was moved into
+      // the folder) lies inside the part already walked, where the first
+      // window passed it by. What the library holds is only listed.
       const moved = change((mailbox) =>
         eachCursor({ ...mailbox, windowDays: Math.min(mailbox.windowDays + MAIL_WINDOW_DAYS, WINDOW_MOST_DAYS) }, (cursor) => ({
           ...cursor,
+          oldestUid: cursor.newestUid + 1,
           done: false,
         })),
       );

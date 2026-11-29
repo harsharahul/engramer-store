@@ -475,9 +475,12 @@ interface StoreState {
   /** What the fetch of the account's mailbox is doing on this device. */
   mailLive: MailState;
   /** Connects a mailbox: the password goes to the Keychain, the login is checked, then the mailbox is kept and fetched. */
-  connectMailbox: (draft: Mailbox, secret: string) => Promise<{ ok: true } | { ok: false; state: MailState }>;
+  connectMailbox: (
+    draft: Mailbox,
+    secret: string,
+  ) => Promise<{ ok: true } | { ok: false; state: MailState; record?: boolean }>;
   /** The connected mailbox's password, typed on a device that does not keep it. */
-  retypeMailPassword: (secret: string) => Promise<{ ok: true } | { ok: false; state: MailState }>;
+  retypeMailPassword: (secret: string) => Promise<{ ok: true } | { ok: false; state: MailState; record?: boolean }>;
   /** Disconnects the mailbox. The mail already kept stays. */
   disconnectMailbox: () => Promise<void>;
   fetchMailNow: () => void;
@@ -1750,8 +1753,9 @@ export const useStore = create<StoreState>((set, get) => {
           set({ activity: { ...get().activity, job: null } });
         }
       },
-      // Without the library in step, what it holds cannot be told from what is new.
-      locked: () => get().session === null || !get().serverSynced,
+      // Locked is the vault without its keys, and nothing else: a library
+      // that is not in step yet is brought in step by the session itself.
+      locked: () => get().session === null,
       online: () => typeof navigator === "undefined" || navigator.onLine !== false,
     },
     tell: (state) => set({ mailLive: state }),

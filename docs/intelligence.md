@@ -157,7 +157,8 @@ the window.
 
 The Mac app can fetch a mailbox by itself, so mail reaches the vault without
 an export. A mailbox is connected in Profile, under Mail: Gmail or iCloud
-with an app password, or another provider with its IMAP server.
+with an app password, or another provider with its IMAP server (TLS on its
+own port, 993 by default).
 
 - **What is fetched.** New mail as it arrives, and the mailbox's history of
   the last 12 months, newest first. "Fetch a year more" goes further back.
@@ -179,9 +180,9 @@ with an app password, or another provider with its IMAP server.
   Security, App-Specific Passwords).
 - **Nothing twice, nothing lost without a word.** A message already in the
   vault is not fetched again, and one device fetches at a time. A message
-  that fails is tried in three sessions and then named in Profile with what
-  went wrong, where it can be tried again. A message over 50 MB is named at
-  once.
+  that fails is tried in three sessions and then counted in Profile by what
+  went wrong, where it can be tried again. A message over 50 MB is counted
+  at once.
 - **Visible and in hand.** The bell shows a fetch with its count and Stop.
   Profile says what the fetch is doing in one sentence (up to date,
   fetching, waiting for the network, waiting for the password, another

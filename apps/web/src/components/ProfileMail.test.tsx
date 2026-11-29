@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MailState } from "../mail/live";
-import { clearMail, connectMail, imapPreset, saveProgress, type Mailbox } from "../mail/mailbox";
+import { clearMail, connectMail, gmailPreset, imapPreset, saveProgress, type Mailbox } from "../mail/mailbox";
 
 /**
  * The Mail section of Profile: where a mailbox is connected, where the
@@ -216,6 +216,33 @@ describe("ProfileMail", () => {
     expect(container.querySelector('input[name="mail-password"]')).toBeNull();
   });
 
+  it("takes a Gmail app password without its spaces also when it is typed again", async () => {
+    connectMail(ACCOUNT, gmailPreset("sam@example.com", NOW), NOW);
+    app.mailLive = { kind: "refused", reason: "no-secret" };
+    await show();
+    type("mail-password", SECRET);
+    await press("Save password");
+    expect(app.retypeMailPassword).toHaveBeenCalledWith("abcdefghijklmnop");
+  });
+
+  it("promises no retry for a mailbox that could not be connected", async () => {
+    app.said = { ok: false, state: { kind: "waiting", reason: "offline" } };
+    await show();
+    type("mail-address", "sam@example.com");
+    type("mail-password", SECRET);
+    await press("Connect");
+    expect(container.textContent).toContain("Check the server and the port, then try again.");
+    expect(container.textContent).not.toContain("tries again by itself");
+  });
+
+  it("does not say up to date while more mail is left to fetch", async () => {
+    connected();
+    app.mailLive = { kind: "idle", lastChecked: NOW, kept: 500, more: true };
+    await show();
+    expect(container.textContent).toContain("More mail is left to fetch.");
+    expect(container.textContent).not.toContain("up to date");
+  });
+
   it("fetches a year more of older mail, and says how far back mail is fetched", async () => {
     const mailbox = connected();
     app.mailLive = { kind: "idle", lastChecked: NOW, kept: 0 };
@@ -239,7 +266,7 @@ describe("ProfileMail", () => {
     );
     app.mailLive = { kind: "idle", lastChecked: NOW, kept: 0 };
     await show();
-    expect(container.textContent).toContain("1 message could not be fetched: it is larger than 50 MB.");
+    expect(container.textContent).toContain("1 message could not be fetched whole: it is larger than 50 MB.");
     await press("Try again");
     expect(app.retrySkippedMail).toHaveBeenCalledTimes(1);
     await press("Dismiss");

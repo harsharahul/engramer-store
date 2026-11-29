@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { MailState } from "./live";
 import type { Skipped } from "./mailbox";
-import { asksForPassword, skippedSentence, stateSentence } from "./states";
+import { asksForPassword, connectSentence, skippedSentence, stateSentence } from "./states";
 
 const AT = 1_784_256_265_000;
 /** A clock the tests can read: the minutes of the hour. */
@@ -16,6 +16,41 @@ describe("stateSentence", () => {
 
   it("says when mail was last checked", () => {
     expect(says({ kind: "idle", lastChecked: AT, kept: 0 })).toBe("Mail is up to date. Last checked at t44.");
+  });
+
+  it("does not say up to date while more mail is left", () => {
+    expect(says({ kind: "idle", lastChecked: AT, kept: 500, more: true })).toBe(
+      "More mail is left to fetch. The fetch goes on within a minute.",
+    );
+    expect(says({ kind: "idle", lastChecked: AT, kept: 2, more: true, stopped: true })).toBe(
+      "The fetch was stopped. It goes on with Fetch mail now, or by itself within 15 minutes.",
+    );
+  });
+
+  it("says what to do when a mailbox could not be connected, and promises no retry", () => {
+    const failed = (state: MailState, record = false) => connectSentence({ state, record });
+    expect(failed({ kind: "refused", reason: "login" })).toBe("The mail server refused this user or password.");
+    expect(failed({ kind: "refused", reason: "app-password" })).toBe(
+      "Gmail refused this password. Use an app password, not the password of the Google account.",
+    );
+    for (const lost of [
+      { kind: "refused", reason: "unreachable" },
+      { kind: "waiting", reason: "offline" },
+    ] satisfies MailState[]) {
+      expect(failed(lost)).toBe("The mail server could not be reached. Check the server and the port, then try again.");
+    }
+    expect(failed({ kind: "waiting", reason: "throttled", until: AT })).toBe(
+      "The mail server asked to slow down. Try again in a few minutes.",
+    );
+    expect(failed({ kind: "refused", reason: "tls" })).toBe(
+      "This server's certificate could not be checked. No mail is fetched over a connection that is not safe.",
+    );
+    expect(failed({ kind: "off" }, true)).toBe(
+      "The mailbox could not be kept in the account's settings. Update the app on this Mac, then try again.",
+    );
+    for (const sentence of [failed({ kind: "refused", reason: "unreachable" }), failed({ kind: "waiting", reason: "offline" })]) {
+      expect(sentence).not.toMatch(/by itself|tries again/);
+    }
   });
 
   it("counts a fetch that runs", () => {
@@ -68,7 +103,7 @@ describe("stateSentence", () => {
       "Mail is fetched by the Mac app. Mail it has fetched is here on every device.",
     );
     expect(refusal("skipped-full")).toBe(
-      "50 messages could not be fetched. Look at them below before more mail is fetched.",
+      "50 messages could not be fetched. Try them again or dismiss them below, then more mail is fetched.",
     );
   });
 
@@ -99,7 +134,9 @@ describe("skippedSentence", () => {
   });
 
   it("counts the messages that were given up on, by what went wrong", () => {
-    expect(skippedSentence([entry(1, "too-large")])).toBe("1 message could not be fetched: it is larger than 50 MB.");
+    expect(skippedSentence([entry(1, "too-large")])).toBe(
+      "1 message could not be fetched whole: it is larger than 50 MB.",
+    );
     expect(
       skippedSentence([
         entry(1, "too-large"),
@@ -111,7 +148,10 @@ describe("skippedSentence", () => {
         entry(7, "timeout", 1),
       ]),
     ).toBe(
-      "6 messages could not be fetched: 2 are larger than 50 MB, 1 could not be read, 1 was stored without all of its files, 2 did not come from the mail server.",
+      "6 messages could not be fetched whole: 2 are larger than 50 MB, 1 could not be read, 1 is stored without all of its files, 2 did not come from the mail server.",
+    );
+    expect(skippedSentence([entry(4, "partial")])).toBe(
+      "1 message could not be fetched whole: it is stored without all of its files.",
     );
   });
 });

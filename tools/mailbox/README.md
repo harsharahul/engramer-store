@@ -49,8 +49,23 @@ name against it as the app does.
 
 The app checks a mail server's certificate against the system's trust store,
 and the run's certificate is not in it. To point the app at this mailbox,
-trust `tools/mailbox/.run/cert.pem` for SSL in Keychain Access for the time
-of the check, and remove it afterwards. Then, in Profile, under Mail:
+trust that one certificate for the time of the check:
+
+```sh
+security add-trusted-cert -r trustAsRoot -p ssl \
+  -k ~/Library/Keychains/login.keychain-db tools/mailbox/.run/cert.pem
+```
+
+It is named "Engram mailbox check", it is good for `localhost` only, and it
+is not a certificate authority, so it cannot vouch for any other server.
+Remove it when the check is done, before `stop.sh` deletes the file:
+
+```sh
+security remove-trusted-cert tools/mailbox/.run/cert.pem
+security delete-certificate -c "Engram mailbox check" ~/Library/Keychains/login.keychain-db
+```
+
+Then, in Profile, under Mail:
 
 1. Choose Other. Address `alex@example.com`, server `localhost`, the port
    `start.sh` printed, and the password from `tools/mailbox/.run/password`.

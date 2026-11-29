@@ -12,12 +12,19 @@ import {
   type Mailbox,
   type MailboxKind,
 } from "../mail/mailbox";
-import { asksForPassword, NOT_CHECKED, skippedSentence, stateSentence, WHO_FETCHES } from "../mail/states";
+import {
+  asksForPassword,
+  connectSentence,
+  NOT_CHECKED,
+  skippedSentence,
+  stateSentence,
+  WHO_FETCHES,
+} from "../mail/states";
 import { nativeMailAvailable } from "../native";
 import { useStore } from "../store";
 import { Button } from "./ui/button";
 
-type Said = { ok: true } | { ok: false; state: MailState };
+type Said = { ok: true } | { ok: false; state: MailState; record?: boolean };
 
 const PROVIDERS: { kind: MailboxKind; name: string }[] = [
   { kind: "gmail", name: "Gmail" },
@@ -71,7 +78,7 @@ function ConnectForm(props: { connect: (draft: Mailbox, secret: string) => Promi
       .catch((): Said => ({ ok: false, state: { kind: "waiting", reason: "offline" } }));
     setBusy(false);
     if (!said.ok) {
-      setRefusal(stateSentence(said.state));
+      setRefusal(connectSentence(said));
     }
   };
 
@@ -186,7 +193,7 @@ function ConnectForm(props: { connect: (draft: Mailbox, secret: string) => Promi
 }
 
 /** The step for a fetch that waits for the mailbox's password. */
-function PasswordAgain(props: { retype: (secret: string) => Promise<Said> }) {
+function PasswordAgain(props: { kind: MailboxKind; retype: (secret: string) => Promise<Said> }) {
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
@@ -195,14 +202,14 @@ function PasswordAgain(props: { retype: (secret: string) => Promise<Said> }) {
     if (!secret || busy) {
       return;
     }
-    const typed = secret;
+    const typed = typedPassword(props.kind, secret);
     setSecret("");
     setBusy(true);
     setRefusal(null);
     const said = await props.retype(typed).catch((): Said => ({ ok: false, state: { kind: "waiting", reason: "offline" } }));
     setBusy(false);
     if (!said.ok) {
-      setRefusal(stateSentence(said.state));
+      setRefusal(connectSentence(said));
     }
   };
   return (
@@ -256,7 +263,7 @@ function Connected(props: { mailbox: Mailbox; state: MailState; canFetch: boolea
           </div>
         )}
       </div>
-      {canFetch && asksForPassword(state) && <PasswordAgain retype={(secret) => store.retypeMailPassword(secret)} />}
+      {canFetch && asksForPassword(state) && <PasswordAgain kind={mailbox.kind} retype={(secret) => store.retypeMailPassword(secret)} />}
       {skipped && (
         <div className="profile-row">
           <div className="profile-row-main">

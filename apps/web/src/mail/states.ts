@@ -20,7 +20,12 @@ export function stateSentence(state: MailState, time: (ms: number) => string = c
     case "off":
       return "No mailbox is connected.";
     case "idle":
-      return `Mail is up to date. Last checked at ${time(state.lastChecked)}.`;
+      if (state.stopped) {
+        return "The fetch was stopped. It goes on with Fetch mail now, or by itself within 15 minutes.";
+      }
+      return state.more
+        ? "More mail is left to fetch. The fetch goes on within a minute."
+        : `Mail is up to date. Last checked at ${time(state.lastChecked)}.`;
     case "fetching":
       return state.total > 0 ? `Fetching mail: ${state.done} of ${state.total}.` : "Fetching mail.";
     case "waiting":
@@ -56,7 +61,7 @@ export function stateSentence(state: MailState, time: (ms: number) => string = c
         case "unavailable":
           return WHO_FETCHES;
         case "skipped-full":
-          return `${MAIL_SKIPPED_MAX} messages could not be fetched. Look at them below before more mail is fetched.`;
+          return `${MAIL_SKIPPED_MAX} messages could not be fetched. Try them again or dismiss them below, then more mail is fetched.`;
       }
   }
   return "";
@@ -84,7 +89,7 @@ function kindOf(reason: string): "large" | "unreadable" | "partial" | "server" {
 const WORDS: Record<ReturnType<typeof kindOf>, [one: string, many: string]> = {
   large: ["is larger than 50 MB", "are larger than 50 MB"],
   unreadable: ["could not be read", "could not be read"],
-  partial: ["was stored without all of its files", "were stored without all of their files"],
+  partial: ["is stored without all of its files", "are stored without all of their files"],
   server: ["did not come from the mail server", "did not come from the mail server"],
 };
 
@@ -103,10 +108,36 @@ export function skippedSentence(skipped: Skipped[]): string | undefined {
   }
   if (givenUp.length === 1) {
     const [only] = counts.keys();
-    return `1 message could not be fetched: it ${WORDS[only!][0]}.`;
+    return `1 message could not be fetched whole: it ${WORDS[only!][0]}.`;
   }
   const parts = (["large", "unreadable", "partial", "server"] as const)
     .filter((kind) => counts.has(kind))
     .map((kind) => `${counts.get(kind)} ${WORDS[kind][counts.get(kind) === 1 ? 0 : 1]}`);
-  return `${givenUp.length} messages could not be fetched: ${parts.join(", ")}.`;
+  return `${givenUp.length} messages could not be fetched whole: ${parts.join(", ")}.`;
+}
+
+/**
+ * The sentence for a mailbox that could not be connected, or a password
+ * that could not be saved. Nothing is tried again by itself then, so the
+ * sentence says what the person can do, and promises no retry.
+ */
+export function connectSentence(said: { state: MailState; record?: boolean }): string {
+  const { state } = said;
+  if (said.record) {
+    return "The mailbox could not be kept in the account's settings. Update the app on this Mac, then try again.";
+  }
+  if (state.kind === "refused") {
+    switch (state.reason) {
+      case "login":
+        return "The mail server refused this user or password.";
+      case "unreachable":
+        return "The mail server could not be reached. Check the server and the port, then try again.";
+      default:
+        return stateSentence(state);
+    }
+  }
+  if (state.kind === "waiting" && state.reason === "throttled") {
+    return "The mail server asked to slow down. Try again in a few minutes.";
+  }
+  return "The mail server could not be reached. Check the server and the port, then try again.";
 }
