@@ -324,6 +324,13 @@ describe("the Mac shell's hidden title bar", () => {
     expect(bodies.some((b) => /padding-left:\s*max\(16px,\s*calc\(93px - var\(--sidebar-w/.test(b))).toBe(true);
   });
 
+  it("keeps the file viewer's name clear of the traffic lights", () => {
+    // The viewer covers the whole window, sidebar too, so its top bar
+    // leaves the whole 93px corner free (the lights end at 79px, then 14px).
+    const bodies = [...CSS.matchAll(/\.frame\.shell-mac \.preview-top\s*\{([^}]*)\}/g)].map((m) => m[1] ?? "");
+    expect(bodies.some((b) => /padding-left:\s*93px/.test(b))).toBe(true);
+  });
+
   it("starts the sidebar's contents below the toolbar row the lights sit in", () => {
     const rule = /\.frame\.shell-mac > \.sidebar\s*\{([^}]*)\}/.exec(CSS);
     expect(rule?.[1] ?? "").toMatch(/padding-top:\s*calc\(var\(--toolbar-h\) - var\(--pane-inset\)\)/);

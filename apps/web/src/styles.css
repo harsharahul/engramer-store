@@ -7351,6 +7351,12 @@ button.link {
   user-select: none;
 }
 
+/* The file viewer and the editors cover the whole window, sidebar too:
+   their top bar leaves the lights' whole corner free. */
+.frame.shell-mac .preview-top {
+  padding-left: 93px;
+}
+
 /* Email in the preview: headers on the app's surfaces, the body in a
    white sandboxed frame, as mail clients show HTML mail. */
 .mail-view {
