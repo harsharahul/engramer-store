@@ -10,12 +10,17 @@
  * It holds no password. The password stays in the keychain of the device
  * it was typed on, under the mailbox's id; a device without it asks.
  *
- * Each change of the record carries the time it was made, and the newer
- * word wins when two devices disagree. Disconnecting is a word too (the
- * mailbox is null), so a device that still holds the mailbox does not
- * bring it back. Settings that say nothing about mail were written by a
- * build from before mail: they leave the record alone, and the device
- * sends it back up.
+ * Two devices may each hold a word on the mailbox. They merge the same
+ * way on every device, in either order:
+ * - A mailbox that was disconnected is named in `ended`, and no record of
+ *   it comes back, whatever the clocks say. So a device that was still
+ *   fetching when another one disconnected cannot undo the disconnect.
+ * - Among the records still alive, the newer one wins.
+ * Settings that say nothing about mail were written by a build from before
+ * mail: they leave the record alone, and the device sends it back up. A
+ * record a newer build wrote is carried as it is, and used only where this
+ * build can read it. A section in a later format (`v` above 1) is carried
+ * whole: kept, sent on, never merged and never written over.
  */
 
 import { settingChanged } from "../settingsbus";
@@ -57,19 +62,29 @@ export interface Mailbox {
   connectedAt: number;
 }
 
-/** What the settings say about mail: the mailbox, or that it was disconnected, and when that was said. */
+/** What the settings say about mail. */
 export interface MailSection {
+  /** The format. A build carries a later one whole and does not read it. */
+  v: 1;
+  /** When the newest word in it was said. */
   changedAt: number;
+  /** The connected mailbox, or none. */
   mailbox: Mailbox | null;
+  /** The ids of mailboxes that were disconnected: at most `MAIL_ENDED_MAX`, in order. */
+  ended: string[];
 }
 
 /** The first fetch takes the last year; "Fetch older mail" moves it back. */
 export const MAIL_WINDOW_DAYS = 365;
 export const MAIL_SKIPPED_MAX = 50;
+export const MAIL_ENDED_MAX = 8;
 const REASON_MAX = 12;
 const KEY_MAX = 24;
 const TEXT_MAX = 254;
+const ID_MAX = 64;
 const FOLDERS_MAX = 8;
+/** A section larger than this is nobody's mailbox record. */
+const SECTION_MAX = 6_000;
 
 function newId(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(8));
@@ -122,9 +137,11 @@ export function skipKey(uidValidity: number, uid: number): string {
 
 /** Notes one more failed try for a message; the newest `MAIL_SKIPPED_MAX` are remembered. */
 export function withSkipped(mailbox: Mailbox, key: string, reason: string): Mailbox {
-  const before = mailbox.skipped.find((entry) => entry.key === key);
-  const entry: Skipped = { key: key.slice(0, KEY_MAX), reason: reason.slice(0, REASON_MAX), tries: (before?.tries ?? 0) + 1 };
-  const rest = mailbox.skipped.filter((other) => other.key !== key);
+  // Cut once, so a long key still finds its own entry.
+  const kept = key.slice(0, KEY_MAX);
+  const before = mailbox.skipped.find((entry) => entry.key === kept);
+  const entry: Skipped = { key: kept, reason: reason.slice(0, REASON_MAX), tries: (before?.tries ?? 0) + 1 };
+  const rest = mailbox.skipped.filter((other) => other.key !== kept);
   return { ...mailbox, skipped: [...rest, entry].slice(-MAIL_SKIPPED_MAX) };
 }
 
@@ -151,6 +168,7 @@ function validCursor(value: unknown): value is Cursor {
   );
 }
 
+/** A mailbox this build can connect to and fetch. */
 function validMailbox(value: unknown): value is Mailbox {
   const mailbox = value as Mailbox | null;
   if (typeof mailbox !== "object" || mailbox === null) {
@@ -178,23 +196,75 @@ function validMailbox(value: unknown): value is Mailbox {
   );
 }
 
-function validSection(value: unknown): value is MailSection {
-  const section = value as MailSection | null;
-  return typeof section === "object" && section !== null && isCount(section.changedAt) && (section.mailbox === null || validMailbox(section.mailbox));
+/**
+ * Reads a section as far as the merge needs it: its time, the id of its
+ * mailbox, the ids that ended. What else the mailbox holds is left as it
+ * is, so a record a newer build wrote passes through this one unchanged.
+ */
+function readSection(value: unknown): MailSection | undefined {
+  const section = value as Partial<MailSection> | null;
+  if (typeof section !== "object" || section === null || section.v !== 1 || !isCount(section.changedAt)) {
+    return undefined;
+  }
+  const mailbox = section.mailbox as Mailbox | null | undefined;
+  const named = mailbox === null || (typeof mailbox === "object" && isText(mailbox.id, ID_MAX));
+  const ended = section.ended ?? [];
+  if (!named || !Array.isArray(ended) || ended.length > MAIL_ENDED_MAX || !ended.every((id) => isText(id, ID_MAX))) {
+    return undefined;
+  }
+  try {
+    if (JSON.stringify(section).length > SECTION_MAX) {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return { v: 1, changedAt: section.changedAt, mailbox: mailbox as Mailbox | null, ended: [...ended] };
 }
 
-/** The device's copy of what the account says about mail; undefined when it says nothing. */
-export function loadMail(account: string): MailSection | undefined {
+/** A section in a format later than this build's: carried whole, never read. */
+function isLater(value: unknown): boolean {
+  const section = value as { v?: unknown } | null;
+  if (typeof section !== "object" || section === null || typeof section.v !== "number" || !(section.v > 1)) {
+    return false;
+  }
+  try {
+    return JSON.stringify(section).length <= SECTION_MAX;
+  } catch {
+    return false;
+  }
+}
+
+/** The connected mailbox, where this build can use it. */
+export function mailboxOf(section: MailSection | undefined): Mailbox | undefined {
+  return section && validMailbox(section.mailbox) ? section.mailbox : undefined;
+}
+
+function stored(account: string): unknown {
   try {
     const raw = localStorage.getItem(storageKey(account));
-    const parsed: unknown = raw ? JSON.parse(raw) : undefined;
-    return validSection(parsed) ? parsed : undefined;
+    return raw ? (JSON.parse(raw) as unknown) : undefined;
   } catch {
     return undefined;
   }
 }
 
-function write(account: string, section: MailSection): void {
+/** The device's copy of what the account says about mail, where this build can read it; undefined when it says nothing. */
+export function loadMail(account: string): MailSection | undefined {
+  return readSection(stored(account));
+}
+
+/**
+ * What the device's settings carry about mail to the account: its record,
+ * or a later format's section exactly as it arrived. Undefined when the
+ * device holds no word.
+ */
+export function mailForSync(account: string): unknown {
+  const held = stored(account);
+  return isLater(held) ? held : readSection(held);
+}
+
+function write(account: string, section: unknown): void {
   try {
     localStorage.setItem(storageKey(account), JSON.stringify(section));
   } catch {
@@ -203,33 +273,113 @@ function write(account: string, section: MailSection): void {
   mailEvents.dispatchEvent(new Event(MAIL_EVENT));
 }
 
+/** A time later than the word it replaces, also when the clock stands still or runs back. */
+function later(now: number, before: MailSection | undefined): number {
+  return Math.max(now, (before?.changedAt ?? -1) + 1);
+}
+
+/** The newest `MAIL_ENDED_MAX` ended ids, in one order on every device. */
+function endedOf(...lists: readonly string[][]): string[] {
+  return [...new Set(lists.flat())].sort().slice(-MAIL_ENDED_MAX);
+}
+
 /**
- * Sets the account's mailbox on this device (null disconnects) and tells
- * the sync. The change is stamped later than the word it replaces, also
- * when the clock stands still or runs back, so it wins on every device.
+ * Connects a mailbox for the account on this device and tells the sync.
+ * The mailbox connected before, if another, ends. Throws for a record
+ * this build could not fetch (an empty host or user, a port out of range).
  */
-export function saveMail(account: string, mailbox: Mailbox | null, now: number): void {
+export function connectMail(account: string, mailbox: Mailbox, now: number): void {
+  if (!validMailbox(mailbox)) {
+    throw new Error("the mailbox is not well formed");
+  }
+  if (isLater(stored(account))) {
+    throw new Error("the account's mail was set up by a newer version of the app");
+  }
   const before = loadMail(account);
-  write(account, { changedAt: Math.max(now, (before?.changedAt ?? -1) + 1), mailbox });
+  const replaced = before?.mailbox && before.mailbox.id !== mailbox.id ? [before.mailbox.id] : [];
+  const section: MailSection = { v: 1, changedAt: later(now, before), mailbox, ended: endedOf(before?.ended ?? [], replaced) };
+  write(account, section);
+  settingChanged();
+}
+
+/** Disconnects the account's mailbox and tells the sync. The mail already kept stays. */
+export function disconnectMail(account: string, now: number): void {
+  const before = loadMail(account);
+  if (!before?.mailbox) {
+    return;
+  }
+  const section: MailSection = { v: 1, changedAt: later(now, before), mailbox: null, ended: endedOf(before.ended, [before.mailbox.id]) };
+  write(account, section);
   settingChanged();
 }
 
 /**
- * Takes what the account's settings say about mail. The newer word wins.
- * Returns whether this device knew more (its word is newer, or the
- * settings said nothing and it holds a word), in which case the caller
- * pushes the settings so the account has it again.
+ * Saves a fetch's progress (a cursor, a message that failed) and tells the
+ * sync. Only for the mailbox the device still holds: a fetch that outlives
+ * a disconnect, or the connecting of another mailbox, writes nothing and
+ * learns so from the answer.
  */
-export function applyMail(account: string, remote: MailSection | undefined): boolean {
-  const local = loadMail(account);
-  if (!validSection(remote)) {
-    return local !== undefined;
+export function saveProgress(account: string, id: string, change: (mailbox: Mailbox) => Mailbox, now: number): boolean {
+  const before = loadMail(account);
+  const held = mailboxOf(before);
+  if (!before || !held || held.id !== id) {
+    return false;
   }
-  if (local && local.changedAt >= remote.changedAt) {
-    return local.changedAt > remote.changedAt;
+  const changed = change(held);
+  if (!validMailbox(changed) || changed.id !== id) {
+    return false;
   }
-  write(account, remote);
-  return false;
+  const section: MailSection = { v: 1, changedAt: later(now, before), mailbox: changed, ended: before.ended };
+  write(account, section);
+  settingChanged();
+  return true;
+}
+
+/** Two words on the account's mailbox as one, the same in either order. */
+function merged(a: MailSection, b: MailSection): MailSection {
+  const ended = endedOf(a.ended, b.ended);
+  const alive = [a, b].filter((section) => section.mailbox !== null && !ended.includes(section.mailbox.id));
+  // The newer record wins; two said at one instant are told apart by their text.
+  alive.sort((x, y) => y.changedAt - x.changedAt || (JSON.stringify(x.mailbox) < JSON.stringify(y.mailbox) ? 1 : -1));
+  return { v: 1, changedAt: Math.max(a.changedAt, b.changedAt), mailbox: alive[0]?.mailbox ?? null, ended };
+}
+
+/**
+ * Takes what the account's settings say about mail and merges it with the
+ * device's word. Returns whether the device knew more than the settings
+ * said, in which case the caller pushes so the account has it again.
+ *
+ * Settings with no word on mail leave the device's record. A section in a
+ * later format is kept whole in place of the device's own word, and a
+ * device that holds one sends it back over an older format's. A section
+ * this build cannot read at all is not its to judge: nothing changes and
+ * nothing is pushed. So two builds never push over each other in turns.
+ */
+export function applyMail(account: string, remote: unknown): boolean {
+  const held = stored(account);
+  if (remote === undefined) {
+    return mailForSync(account) !== undefined;
+  }
+  if (isLater(remote)) {
+    if (JSON.stringify(held) !== JSON.stringify(remote)) {
+      write(account, remote);
+    }
+    return false;
+  }
+  const theirs = readSection(remote);
+  if (!theirs) {
+    return false;
+  }
+  if (isLater(held)) {
+    return true;
+  }
+  const local = readSection(held);
+  const result = local ? merged(local, theirs) : theirs;
+  const text = JSON.stringify(result);
+  if (!local || text !== JSON.stringify(local)) {
+    write(account, result);
+  }
+  return text !== JSON.stringify(theirs);
 }
 
 /** Drops the device's copy at sign-out: an address is a fragment of the account. The account's settings keep theirs. */

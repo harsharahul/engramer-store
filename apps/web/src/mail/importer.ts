@@ -66,10 +66,18 @@ export interface ImportTarget {
   parse?(raw: Uint8Array): Promise<ParsedMessage>;
 }
 
+/**
+ * What happened to a message handed to the ingest path. `partial`: the
+ * email is stored, and a file of it is not (an attachment that failed, or
+ * the email's list of them); handing the message in again finishes it.
+ * `skipped`: nothing of it is stored. Both are named in the report.
+ */
+export type Ingested = "stored" | "present" | "partial" | "skipped";
+
 /** The one path that stores a message, for an import and for a fetch alike. */
 export interface MailIngest {
-  /** Stores one message; resolves with what happened to it. A skipped message is named in the report. */
-  ingest(raw: Uint8Array, from: MessageOrigin, fallbackName: string): Promise<"stored" | "present" | "skipped">;
+  /** Stores one message; resolves with what happened to it, and does not reject. */
+  ingest(raw: Uint8Array, from: MessageOrigin, fallbackName: string): Promise<Ingested>;
   /** Whether the library already holds this Message-ID (or fallback key), in the Trash included. */
   holds(key: string): boolean;
   /** What this ingest stored, found present and skipped so far. */
@@ -120,7 +128,9 @@ function shortReason(error: unknown): string {
  * message with no Message-ID is known only by its content: undefined.
  */
 export function dedupeKeyOfHeader(messageIdHeader: string | undefined): string | undefined {
-  const id = (messageIdHeader ?? "").replace(/\r?\n[ \t]+/g, " ").trim();
+  // Unfolded as the parser unfolds it: the line break goes, the whitespace
+  // of the fold stays.
+  const id = (messageIdHeader ?? "").replace(/\r?\n(?=[ \t])/g, "").trim();
   return id || undefined;
 }
 
@@ -219,8 +229,35 @@ export function mailIngest(target: ImportTarget, folderPath: string[], progress:
     return ids;
   };
 
+  /**
+   * Stores an email's files and lists them on its record. Answers whether
+   * the email is whole now. One that is not is remembered with the files it
+   * has, so handing the message in again finishes it.
+   */
+  const finish = async (recordId: string, mail: MailMeta, built: ReturnType<typeof buildEmail>, label: string): Promise<boolean> => {
+    const ids = await storeAttachments(recordId, built, label);
+    let listed = mail.attachmentIds;
+    if (ids.length !== listed.length || ids.some((id, i) => id !== listed[i])) {
+      try {
+        await target.setMail(recordId, { ...mail, attachmentIds: ids });
+        listed = ids;
+      } catch (error) {
+        report.skipped.push({ name: label, reason: `its attachments could not be listed: ${shortReason(error)}` });
+      }
+    }
+    const whole = listed.length >= built.attachments.length;
+    if (!whole) {
+      present.set(built.dedupeKey, { id: recordId, mail: { ...mail, attachmentIds: listed } });
+    }
+    return whole;
+  };
+
   const ingest: MailIngest["ingest"] = async (raw, from, fallbackName) => {
     const label = subjectOf(raw) || fallbackName;
+    if (raw.length > MESSAGE_MAX) {
+      report.skipped.push({ name: label, reason: "larger than 50 MB" });
+      return "skipped";
+    }
     let parsed: ParsedMessage;
     try {
       parsed = await parse(raw);
@@ -240,17 +277,15 @@ export function mailIngest(target: ImportTarget, folderPath: string[], progress:
       // email is left alone: its list never shrinks, so an attachment the
       // owner deleted since is not stored again.
       const existing = present.get(built.dedupeKey);
+      let whole = true;
       if (existing && existing.mail.attachmentIds.length < built.attachments.length) {
-        // Once per run, even when the source holds the message twice.
+        // Claimed before the wait, so the same message twice in flight is
+        // finished once.
         present.delete(built.dedupeKey);
-        const ids = await storeAttachments(existing.id, built, label);
-        const before = existing.mail.attachmentIds;
-        if (ids.length !== before.length || ids.some((id, i) => id !== before[i])) {
-          await target.setMail(existing.id, { ...existing.mail, attachmentIds: ids });
-        }
+        whole = await finish(existing.id, existing.mail, built, label);
       }
       progress();
-      return "present";
+      return whole ? "present" : "partial";
     }
     // Claimed before any await, so the same message twice in flight is
     // stored once.
@@ -274,12 +309,9 @@ export function mailIngest(target: ImportTarget, folderPath: string[], progress:
     }
     report.imported++;
 
-    const ids = await storeAttachments(recordId, built, label);
-    if (ids.length > 0) {
-      await target.setMail(recordId, { ...built.meta, attachmentIds: ids });
-    }
+    const whole = await finish(recordId, built.meta, built, label);
     progress(built.record.subject || built.name);
-    return "stored";
+    return whole ? "stored" : "partial";
   };
 
   const dates = () => {

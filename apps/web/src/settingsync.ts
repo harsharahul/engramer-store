@@ -32,7 +32,7 @@ import { factsEnabled, setFactsEnabled } from "./intel/scan";
 import { semanticEnabled, setSemanticEnabled } from "./intel/semantic";
 import { idleLockMinutes, setIdleLockMinutes } from "./idlelock";
 import { mergePins, pinnedKeys } from "./keypins";
-import { applyMail, loadMail, type MailSection } from "./mail/mailbox";
+import { applyMail, mailForSync } from "./mail/mailbox";
 import { onSettingChanged } from "./settingsbus";
 import { readingWindowMonths, setReadingWindowMonths } from "./intel/reading";
 import { assembleTripsEnabled, setAssembleTripsEnabled } from "./intel/trips";
@@ -70,11 +70,11 @@ export interface SyncedSettings {
    * trips, notices read, recent searches. Merged by union, never
    * overwritten; absent means the blob predates them. */
   decisions?: Decisions;
-  /** The mailbox the account fetches mail from, or that it was
-   * disconnected, and when that was said: the newer word wins. It holds
-   * no password. Absent means the blob predates mail, or a build from
-   * before mail wrote it. */
-  mail?: MailSection;
+  /** What the account says about its mailbox: a `MailSection`
+   * (mail/mailbox.ts, which owns its merge), or a later format's section
+   * carried whole. It holds no password. Absent means the blob predates
+   * mail, or a build from before mail wrote it. */
+  mail?: unknown;
 }
 
 /** Fires after a remote blob is applied, so open views re-read the
@@ -108,10 +108,10 @@ function writeMark(account: string, updatedAt: number): void {
  * neither, so it can never wipe them). */
 export function snapshotSettings(account?: string): SyncedSettings {
   const policy = loadPolicy();
-  const mail = account ? loadMail(account) : undefined;
+  const mail = account ? mailForSync(account) : undefined;
   return {
     ...(account ? { decisions: loadDecisions(account) } : {}),
-    ...(mail ? { mail } : {}),
+    ...(mail !== undefined ? { mail } : {}),
     version: 1,
     ocr: ocrEnabled(),
     semantic: semanticEnabled(),
