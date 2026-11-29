@@ -46,8 +46,18 @@ export interface EmailRecord {
   /** The files that came with it. Their ids are in the metadata's
    * `mail.attachmentIds`, in this order: the record is stored first. */
   attachments: { name: string; mime: string; size: number; digest: string }[];
-  source: { kind: "import"; label: string };
+  source: MessageOrigin;
 }
+
+/**
+ * Where a message came from: a file the owner imported, or a place in a
+ * mailbox a device fetched it from. A fetched message keeps its mailbox's
+ * address, the folder and its UID under the folder's UIDVALIDITY, and
+ * Gmail's own id for the message where the server states one.
+ */
+export type MessageOrigin =
+  | { kind: "import"; label: string }
+  | { kind: "imap"; account: string; folder: string; uidValidity: number; uid: number; gmMsgId?: string };
 
 export interface BuiltAttachment {
   name: string;
@@ -163,7 +173,8 @@ function onePixel(bytes: Uint8Array, mime: string): boolean {
 export function buildEmail(
   parsed: ParsedMessage,
   raw: Uint8Array,
-  source: { label: string },
+  /** Where the message came from; a bare label is an import's source file. */
+  source: MessageOrigin | { label: string },
 ): BuiltEmail {
   const sender = mailboxes(parsed.from ? [parsed.from] : undefined)[0] ?? { name: "", address: "" };
   const from = { name: sender.name || sender.address, address: sender.address };
@@ -223,7 +234,7 @@ export function buildEmail(
       size: bytes.length,
       digest,
     })),
-    source: { kind: "import", label: source.label },
+    source: "kind" in source ? source : { kind: "import", label: source.label },
   };
 
   return {

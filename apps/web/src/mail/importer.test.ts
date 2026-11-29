@@ -3,7 +3,7 @@ import { contentDigest, ready, type FileMetadata, type MailMeta } from "@engrame
 import type { ActivityJob } from "../activity";
 import type { Fact } from "../intel/facts";
 import type { UploadSource } from "../transfer";
-import { importMail, type ImportTarget } from "./importer";
+import { dedupeKeyOfHeader, importMail, mailIngest, MESSAGE_MAX, type ImportTarget, type MessageOrigin } from "./importer";
 import { EMAIL_MIME } from "./kind";
 
 const utf8 = new TextEncoder();
@@ -403,5 +403,174 @@ describe("importMail", () => {
     );
     expect(report.dates).toBe(2);
     expect(rig.seen.finished).toEqual([["Imported 1 email and 1 attachment; 2 new dates", ""]]);
+  });
+});
+
+describe("one path stores a message, imported or fetched", () => {
+  beforeAll(async () => {
+    await ready();
+  });
+
+  const FOLDER = ["Mail", "owner@example.com"];
+  const fetched = (uid: number): Extract<MessageOrigin, { kind: "imap" }> => ({ kind: "imap", account: "owner@example.com", folder: "INBOX", uidValidity: 7, uid });
+  const sourceOf = (file: { bytes: Uint8Array }) => (JSON.parse(new TextDecoder().decode(file.bytes)) as { source: unknown }).source;
+
+  it("a fetched message is stored under Mail/<address> with its origin on the record", async () => {
+    const rig = fakeTarget();
+    const ingest = mailIngest(rig.target, FOLDER);
+    const raw = utf8.encode(message("Water bill", { parts: [{ name: "bill.pdf", bytes: pdf("bill") }] }));
+    expect(await ingest.ingest(raw, { ...fetched(41), gmMsgId: "1789000000000000001" }, "Message 41")).toBe("stored");
+    const record = rig.record("Water bill.email");
+    expect(record.folderId).toBe("folder:Mail/owner@example.com");
+    expect(sourceOf(record)).toEqual({ kind: "imap", account: "owner@example.com", folder: "INBOX", uidValidity: 7, uid: 41, gmMsgId: "1789000000000000001" });
+    expect(rig.attachments().map((file) => [file.name, file.folderId, file.mailParent])).toEqual([
+      ["bill.pdf", "folder:Mail/owner@example.com/Attachments/2026", record.id],
+    ]);
+    expect(record.mail!.attachmentIds).toEqual(rig.attachments().map((file) => file.id));
+    expect(ingest.report).toMatchObject({ imported: 1, alreadyPresent: 0, attachments: 1, skipped: [] });
+  });
+
+  it("an imported message keeps the source it always had", async () => {
+    const rig = fakeTarget();
+    await importMail([source(mbox(message("Rent")))], rig.target);
+    expect(rig.record("Rent.email").folderId).toBe("folder:Mail/Imported");
+    expect(sourceOf(rig.record("Rent.email"))).toEqual({ kind: "import", label: "export.mbox" });
+  });
+
+  it("the same message imported from a file and then fetched is stored once, and the other way round", async () => {
+    const rig = fakeTarget();
+    await importMail([source(mbox(message("Rent")))], rig.target);
+    const ingest = mailIngest(rig.target, FOLDER);
+    expect(await ingest.ingest(utf8.encode(message("Rent")), fetched(5), "Message 5")).toBe("present");
+    expect(await ingest.ingest(utf8.encode(message("Gas")), fetched(6), "Message 6")).toBe("stored");
+    expect(ingest.report).toMatchObject({ imported: 1, alreadyPresent: 1 });
+    const again = await importMail([source(mbox(message("Gas"), message("Rent")))], rig.target);
+    expect(again).toMatchObject({ imported: 0, alreadyPresent: 2 });
+    expect(rig.records().map((file) => file.name).sort()).toEqual(["Gas.email", "Rent.email"]);
+  });
+
+  it("holds() answers from a Message-ID header alone, before a body is fetched", async () => {
+    const rig = fakeTarget();
+    const ingest = mailIngest(rig.target, FOLDER);
+    const key = dedupeKeyOfHeader("<Rent@example.com>")!;
+    expect(ingest.holds(key)).toBe(false);
+    await ingest.ingest(utf8.encode(message("Rent")), fetched(5), "Message 5");
+    expect(ingest.holds(key)).toBe(true);
+    // The key is the one the stored email carries.
+    expect(rig.record("Rent.email").mail!.messageId).toBe(key);
+    // A header as a server sends it: folded, with its line end.
+    expect(dedupeKeyOfHeader("\r\n <Rent@example.com>\r\n")).toBe(key);
+    expect(dedupeKeyOfHeader(undefined)).toBeUndefined();
+    expect(dedupeKeyOfHeader("  \r\n")).toBeUndefined();
+  });
+
+  it("a message already in the Trash is held too: fetching does not bring a deleted email back", async () => {
+    const rig = fakeTarget({
+      existing: [
+        { id: "old", name: "Rent.email", type: EMAIL_MIME, folderId: "f", bytes: new Uint8Array(), digest: "d", trashed: true, mail: { messageId: "<Rent@example.com>", from: "", fromAddress: "", to: [], date: 0, subject: "Rent", attachmentIds: [] } },
+      ],
+    });
+    const ingest = mailIngest(rig.target, FOLDER);
+    expect(ingest.holds("<Rent@example.com>")).toBe(true);
+    expect(await ingest.ingest(utf8.encode(message("Rent")), fetched(5), "Message 5")).toBe("present");
+    expect(rig.records()).toHaveLength(1);
+  });
+
+  it("a message that cannot be read, or cannot be stored, is skipped by name and can be tried again", async () => {
+    const rig = fakeTarget({ failOnce: new Set(["Gas.email"]) });
+    const ingest = mailIngest(rig.target, FOLDER);
+    expect(await ingest.ingest(utf8.encode(unreadable("Broken")), fetched(1), "Message 1")).toBe("skipped");
+    expect(await ingest.ingest(utf8.encode(message("Gas")), fetched(2), "Message 2")).toBe("skipped");
+    expect(ingest.report.skipped.map((entry) => entry.name)).toEqual(["Broken", "Gas"]);
+    expect(ingest.holds("<Gas@example.com>")).toBe(false);
+    // The next try stores it.
+    expect(await ingest.ingest(utf8.encode(message("Gas")), fetched(2), "Message 2")).toBe("stored");
+  });
+
+  it("a message whose attachment could not be stored is partial, and the next try finishes it", async () => {
+    const rig = fakeTarget({ failOnce: new Set(["bill.pdf"]) });
+    const ingest = mailIngest(rig.target, FOLDER);
+    const raw = utf8.encode(message("Water bill", { parts: [{ name: "bill.pdf", bytes: pdf("bill") }] }));
+    expect(await ingest.ingest(raw, fetched(41), "Message 41")).toBe("partial");
+    expect(rig.attachments()).toHaveLength(0);
+    expect(ingest.report.skipped.map((entry) => entry.name)).toEqual(["bill.pdf (with Water bill)"]);
+    // The email is held, so a fetch that only asks holds() would never come back for the file:
+    // the caller counts "partial" as a failed try and hands the message in again.
+    expect(ingest.holds("<Water-bill@example.com>")).toBe(true);
+    expect(await ingest.ingest(raw, fetched(41), "Message 41")).toBe("present");
+    expect(rig.attachments().map((file) => file.name)).toEqual(["bill.pdf"]);
+    expect(rig.record("Water bill.email").mail!.attachmentIds).toEqual(rig.attachments().map((file) => file.id));
+  });
+
+  it("a later session finishes a partial message too, and says partial again while a file still fails", async () => {
+    const failing = new Set(["bill.pdf"]);
+    const rig = fakeTarget({ failOnce: failing });
+    const raw = utf8.encode(message("Water bill", { parts: [{ name: "bill.pdf", bytes: pdf("bill") }] }));
+    expect(await mailIngest(rig.target, FOLDER).ingest(raw, fetched(41), "Message 41")).toBe("partial");
+    failing.add("bill.pdf");
+    expect(await mailIngest(rig.target, FOLDER).ingest(raw, fetched(41), "Message 41")).toBe("partial");
+    expect(await mailIngest(rig.target, FOLDER).ingest(raw, fetched(41), "Message 41")).toBe("present");
+    expect(rig.attachments().map((file) => file.name)).toEqual(["bill.pdf"]);
+    expect(rig.records()).toHaveLength(1);
+  });
+
+  it("a message whose attachments could not be listed on its record is partial, not an error", async () => {
+    const rig = fakeTarget();
+    const setMail = rig.target.setMail;
+    let failed = false;
+    rig.target.setMail = async (id, mail) => {
+      if (!failed) {
+        failed = true;
+        throw new Error("the connection dropped");
+      }
+      return setMail(id, mail);
+    };
+    const ingest = mailIngest(rig.target, FOLDER);
+    const raw = utf8.encode(message("Water bill", { parts: [{ name: "bill.pdf", bytes: pdf("bill") }] }));
+    expect(await ingest.ingest(raw, fetched(41), "Message 41")).toBe("partial");
+    expect(await ingest.ingest(raw, fetched(41), "Message 41")).toBe("present");
+    expect(rig.record("Water bill.email").mail!.attachmentIds).toEqual(rig.attachments().map((file) => file.id));
+    expect(rig.attachments()).toHaveLength(1);
+  });
+
+  it("a message over 50 MiB is refused by the path itself, whoever hands it in", async () => {
+    const rig = fakeTarget();
+    const ingest = mailIngest(rig.target, FOLDER);
+    expect(await ingest.ingest(new Uint8Array(MESSAGE_MAX + 1), fetched(9), "Message 9")).toBe("skipped");
+    expect(ingest.report.skipped).toEqual([{ name: "Message 9", reason: "larger than 50 MB" }]);
+    expect(rig.records()).toHaveLength(0);
+  });
+
+  it("the key from a folded Message-ID header is the key the stored email carries", async () => {
+    const rig = fakeTarget();
+    const ingest = mailIngest(rig.target, FOLDER);
+    for (const [subject, header] of [
+      ["Folded", "\r\n <folded@example.com>"],
+      ["Tabbed", "\r\n\t<tabbed@example.com>"],
+      ["Spaced", "   <spaced@example.com>  "],
+      // Two ids over a folded line: the whitespace of the fold stays as it was sent.
+      ["Double", " <one@example.com>\r\n\t<two@example.com>"],
+    ] as const) {
+      const raw = utf8.encode(message(subject, { id: null }).replace("MIME-Version:", `Message-ID:${header}\r\nMIME-Version:`));
+      expect({ subject, outcome: await ingest.ingest(raw, fetched(1), subject) }).toEqual({ subject, outcome: "stored" });
+      expect({ subject, key: dedupeKeyOfHeader(`${header}\r\n`) }).toEqual({ subject, key: rig.record(`${subject}.email`).mail!.messageId });
+    }
+  });
+
+  it("the same message handed in twice at once is stored once", async () => {
+    const rig = fakeTarget();
+    const ingest = mailIngest(rig.target, FOLDER);
+    const raw = utf8.encode(message("Rent"));
+    const outcomes = await Promise.all([ingest.ingest(raw, fetched(5), "Message 5"), ingest.ingest(raw, fetched(5), "Message 5")]);
+    expect(outcomes.sort()).toEqual(["present", "stored"]);
+    expect(rig.records()).toHaveLength(1);
+  });
+
+  it("counts the new dates in what it stored", async () => {
+    const due: Fact = { id: "due:1", kind: "due", document: "invoice", value: "2099-10-01", source: "jsonld", confidence: 1, accepted: "exact" };
+    const rig = fakeTarget({ factsFor: (name) => (name === "Rent.email" ? [due] : []) });
+    const ingest = mailIngest(rig.target, FOLDER);
+    await ingest.ingest(utf8.encode(message("Rent")), fetched(5), "Message 5");
+    expect(ingest.dates()).toBe(1);
   });
 });

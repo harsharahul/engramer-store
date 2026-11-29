@@ -57,6 +57,7 @@ export async function deleteUserCascade(app: FastifyInstance, userId: number): P
     await t.run("DELETE FROM folders WHERE user_id = ?", userId);
     await t.run("DELETE FROM invites WHERE created_by = ?", userId);
     await t.run("DELETE FROM session_keys WHERE user_id = ?", userId);
+    await t.run("DELETE FROM leases WHERE user_id = ?", userId);
     await t.run("DELETE FROM users WHERE id = ?", userId);
   });
   for (const file of files) {

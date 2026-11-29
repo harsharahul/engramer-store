@@ -40,6 +40,7 @@ import { SaveConflictError, copyName } from "./conflict";
 import { analysisLanes, uploadLanes, withAnalysisSlot } from "./analysisslot";
 import { clearCache, loadCache, storeSyncRows } from "./cache";
 import { clearDecisions, decide, decided } from "./decisions";
+import { clearMail } from "./mail/mailbox";
 import { deletionProof } from "./accountdeletion";
 import { boundedRun, folderPlan, pathKey, type TreeFile } from "./uploader";
 import {
@@ -1877,6 +1878,7 @@ export const useStore = create<StoreState>((set, get) => {
       try {
         await clearCache(account).catch(() => {});
         clearDecisions(account);
+        clearMail(account);
         await nativeOfflineClear().catch(() => {});
         // The shell removes the vault, the keys and the extension records,
         // and returns to its first page.
@@ -1923,9 +1925,11 @@ export const useStore = create<StoreState>((set, get) => {
       // The device's mirror of the account's decisions holds plaintext
       // fragments of the library (search terms, notice keys); it must
       // not outlive the session on a shared device. The account's copy
-      // comes back with the next sign-in.
+      // comes back with the next sign-in. So does the mailbox record,
+      // which names an address.
       if (account) {
         clearDecisions(account);
+        clearMail(account);
       }
       set({
         session: null,
