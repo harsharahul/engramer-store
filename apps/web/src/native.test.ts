@@ -381,19 +381,32 @@ describe("mail bridge", () => {
     shim(async (cmd, args) => {
       if (cmd === "mail_open") {
         seen.push(args!);
-        return { name: "INBOX", uidValidity: 7, exists: 172 };
+        return answer;
       }
       throw new Error(`unexpected ${cmd}`);
     });
-    const { nativeMailOpen } = await import("./native");
+    const { nativeMailOpen, NativeMailError } = await import("./native");
+    let answer: unknown = { name: "INBOX", uidValidity: 7, uidNext: 4392, exists: 172 };
     expect(await nativeMailOpen("00112233445566aa", "imap.example.com", 993, "sam", "imap")).toEqual({
       name: "INBOX",
       uidValidity: 7,
+      uidNext: 4392,
       exists: 172,
     });
-    expect(seen).toEqual([
-      { mailboxId: "00112233445566aa", host: "imap.example.com", port: 993, user: "sam", kind: "imap" },
-    ]);
+    // A folder that does not say where its next message will be is not used.
+    answer = { name: "INBOX", uidValidity: 7, exists: 172 };
+    const caught = await nativeMailOpen("00112233445566aa", "imap.example.com", 993, "sam", "imap").catch(
+      (error: unknown) => error,
+    );
+    expect(caught).toBeInstanceOf(NativeMailError);
+    expect((caught as InstanceType<typeof NativeMailError>).code).toBe("protocol");
+    expect(seen[0]).toEqual({
+      mailboxId: "00112233445566aa",
+      host: "imap.example.com",
+      port: 993,
+      user: "sam",
+      kind: "imap",
+    });
   });
 
   it("carries the shell's error with its code", async () => {

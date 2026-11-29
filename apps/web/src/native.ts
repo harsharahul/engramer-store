@@ -1037,6 +1037,9 @@ export type MailKind = "gmail" | "icloud" | "imap";
 export interface MailFolder {
   name: string;
   uidValidity: number;
+  /** The UID the folder's next message will get, or a higher one: what
+   * arrives from now on lies at or above it, all it holds now below it. */
+  uidNext: number;
   exists: number;
 }
 
@@ -1150,11 +1153,11 @@ export async function nativeMailOpen(
 ): Promise<MailFolder> {
   const answer = await mailInvoke("mail_open", { mailboxId, host, port, user, kind });
   const folder = (typeof answer === "object" && answer !== null ? answer : {}) as Record<string, unknown>;
-  const { name, uidValidity, exists } = folder;
-  if (typeof name !== "string" || !count(uidValidity) || !count(exists)) {
+  const { name, uidValidity, uidNext, exists } = folder;
+  if (typeof name !== "string" || !count(uidValidity) || !count(uidNext) || uidNext < 1 || !count(exists)) {
     throw new NativeMailError("protocol", "the shell's folder could not be used");
   }
-  return { name, uidValidity, exists };
+  return { name, uidValidity, uidNext, exists };
 }
 
 /** Messages with a UID above `after`, oldest first; at most `limit`. */

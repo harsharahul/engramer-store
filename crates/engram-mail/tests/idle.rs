@@ -15,7 +15,7 @@ const LOGIN: Login<'static> = Login {
 };
 
 const EXAMINED: &str =
-    "* 172 EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n{tag} OK [READ-ONLY] EXAMINE completed\r\n";
+    "* 172 EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n* OK [UIDNEXT 4392] Predicted next UID\r\n{tag} OK [READ-ONLY] EXAMINE completed\r\n";
 
 fn done() -> Step {
     Step::ExpectRaw {

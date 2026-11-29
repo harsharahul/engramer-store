@@ -236,6 +236,20 @@ export const api = {
       body: JSON.stringify({ blob }),
     }),
 
+  // A named lease: one of the account's devices holds it at a time (the
+  // device that fetches a mailbox). What comes back is checked by the caller.
+  acquireLease: (name: string, device: string, ttlMs: number) =>
+    request<unknown>(`/api/leases/${encodeURIComponent(name)}/acquire`, {
+      method: "POST",
+      body: JSON.stringify({ device, ttlMs }),
+    }),
+
+  releaseLease: (name: string, device: string) =>
+    request<void>(`/api/leases/${encodeURIComponent(name)}/release`, {
+      method: "POST",
+      body: JSON.stringify({ device }),
+    }),
+
   kdfAttributes: (email: string) =>
     request<{ kdf: KdfParams }>(`/api/auth/attributes?email=${encodeURIComponent(email)}`),
 

@@ -99,6 +99,8 @@ pub(crate) struct Answer {
     pub exists: Option<u32>,
     /// The number under which the open folder's UIDs mean something.
     pub uid_validity: Option<u32>,
+    /// The UID the open folder's next message will get, or a higher one.
+    pub uid_next: Option<u32>,
 }
 
 impl Answer {
@@ -192,11 +194,13 @@ pub(crate) async fn ask<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug>(
             Response::Data {
                 status: Status::Ok,
                 outcome,
-            } => {
-                if let Some(ResponseCode::UidValidity(uid_validity)) = &outcome.code {
-                    answer.uid_validity = Some(*uid_validity);
+            } => match &outcome.code {
+                Some(ResponseCode::UidValidity(uid_validity)) => {
+                    answer.uid_validity = Some(*uid_validity)
                 }
-            }
+                Some(ResponseCode::UidNext(uid_next)) => answer.uid_next = Some(*uid_next),
+                _ => {}
+            },
             Response::Done {
                 tag,
                 status,

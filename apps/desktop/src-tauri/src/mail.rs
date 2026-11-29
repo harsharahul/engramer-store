@@ -46,6 +46,7 @@ impl MailFailure {
 pub struct MailFolder {
     name: String,
     uid_validity: u32,
+    uid_next: u32,
     exists: u32,
 }
 
@@ -177,6 +178,7 @@ mod mac {
             MailFolder {
                 name: folder.name,
                 uid_validity: folder.uid_validity,
+                uid_next: folder.uid_next,
                 exists: folder.exists,
             }
         }

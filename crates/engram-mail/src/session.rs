@@ -28,6 +28,10 @@ pub struct Folder {
     pub name: String,
     /// UIDs in this folder mean something only under this number.
     pub uid_validity: u32,
+    /// The UID the folder's next message will get, or a higher one. What
+    /// arrives from now on lies at or above it, and all the folder holds
+    /// now lies below it.
+    pub uid_next: u32,
     /// How many messages the folder holds.
     pub exists: u32,
 }
@@ -141,14 +145,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Session<S> {
         };
         // What a folder holds as it opens is not news.
         self.grew = false;
-        match answer.uid_validity {
-            Some(uid_validity) => Ok(Folder {
-                name: folder.to_string(),
-                uid_validity,
-                exists: answer.exists.unwrap_or(0),
-            }),
-            None => Err(MailError::Protocol("the folder states no UIDVALIDITY")),
-        }
+        let Some(uid_validity) = answer.uid_validity else {
+            return Err(MailError::Protocol("the folder states no UIDVALIDITY"));
+        };
+        let Some(uid_next) = answer.uid_next else {
+            return Err(MailError::Protocol("the folder states no UIDNEXT"));
+        };
+        Ok(Folder {
+            name: folder.to_string(),
+            uid_validity,
+            uid_next,
+            exists: answer.exists.unwrap_or(0),
+        })
     }
 
     /// Takes the connection out of the session for the length of a step.
