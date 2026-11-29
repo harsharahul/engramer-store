@@ -57,13 +57,22 @@ function rig() {
       if (!shell.kept.has(mailbox.id)) {
         throw new NativeMailError("no-secret", "this device keeps no password for the mailbox");
       }
+      shell.open_.add(mailbox.id);
       return { name: "INBOX", uidValidity: 7, uidNext: 1 + shell.mail.length, exists: shell.mail.length };
     },
+    /** The mailboxes the shell holds a connection for, as the real one does. */
+    open_: new Set<string>(),
     watch: async (id: string) => void shell.calls.push(`watch ${id}`),
-    close: async (id: string) => void shell.calls.push(`close ${id}`),
+    async close(id: string) {
+      shell.calls.push(`close ${id}`);
+      shell.open_.delete(id);
+    },
     /** What happens while a session lists new mail, once. */
     duringListNew: undefined as (() => void) | undefined,
-    async listNew(_id: string, after: number) {
+    async listNew(id: string, after: number) {
+      if (!shell.open_.has(id)) {
+        throw new NativeMailError("closed", "the connection to the mail server ended");
+      }
       shell.duringListNew?.();
       return shell.mail.filter((message) => message.uid > after);
     },
@@ -430,6 +439,58 @@ describe("wireMail", () => {
     await t.wiring.settled();
     expect(mailboxOf(loadMail(ACCOUNT))!.skipped).toEqual([]);
     expect(t.shell.olderAsked.length).toBe(asked);
+  });
+
+  it("after a sign-out and a sign-in, the first fetch opens a fresh connection and says what it needs", async () => {
+    const t = rig();
+    const mailbox = draft();
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    // The sign-out: the shell's connection closes and the password goes.
+    await t.wiring.end();
+    clearMail(ACCOUNT);
+    // The sign-in, in the app's order: the library is ready first, and the
+    // account's settings bring the mailbox back a moment later.
+    t.wiring.ready();
+    await t.wiring.settled();
+    connectMail(ACCOUNT, mailbox, NOW);
+    await t.wiring.recordChanged();
+    await t.wiring.settled();
+    // Not "could not be reached": the connection of before is not used again.
+    expect(t.state.told.at(-1)).toEqual({ kind: "refused", reason: "no-secret" });
+  });
+
+  it("checks by the page's clock while the shell has no connection to tick for, and only then", async () => {
+    const t = rig();
+    const mailbox = draft();
+    let reachable = false;
+    const opened = t.shell.open;
+    t.shell.open = async (held) => {
+      if (!reachable) {
+        throw new NativeMailError("unreachable", "the mail server could not be reached");
+      }
+      return opened(held);
+    };
+    t.shell.kept.set(mailbox.id, SECRET);
+    connectMail(ACCOUNT, mailbox, NOW);
+    await t.wiring.recordChanged();
+    await t.wiring.settled();
+    expect(t.state.told.at(-1)).toEqual({ kind: "refused", reason: "unreachable" });
+    // No connection is open, so the shell sends no tick: the page's clock
+    // stands in, and the session is tried again by itself.
+    reachable = true;
+    t.wiring.pageTick();
+    await t.wiring.settled();
+    expect(t.state.told.at(-1)?.kind).toBe("idle");
+    // With a connection watched, the shell's tick counts and the page's is not needed.
+    const sessions = () => t.state.leases.filter((line) => line.startsWith("acquire")).length;
+    const before = sessions();
+    t.wiring.tick(mailbox.id);
+    for (let minute = 0; minute < 30; minute++) {
+      t.wiring.pageTick();
+    }
+    await t.wiring.settled();
+    expect(sessions()).toBe(before);
   });
 
   it("does not fetch on a device that cannot read mail, and says so", async () => {

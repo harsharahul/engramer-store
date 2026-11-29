@@ -36,6 +36,8 @@ import {
 
 /** How long a sign-out waits for the session in hand to end. */
 const END_WAIT_MS = 5_000;
+/** The shell ticks every minute while it watches; past this, the page's clock counts. */
+const SHELL_TICK_GRACE_MS = 90_000;
 /** "Fetch older mail" moves the window back no further than this. */
 const WINDOW_MOST_DAYS = 50 * MAIL_WINDOW_DAYS;
 
@@ -68,6 +70,13 @@ export interface MailWiring {
   changed(mailboxId: string): void;
   /** A minute passed while this mailbox is watched. */
   tick(mailboxId: string): void;
+  /**
+   * A minute passed by the page's own clock. It counts only while the
+   * shell sends no tick: before a connection is open, after one failed, or
+   * after a sign-out. A hidden window's timers run slower, so the shell's
+   * tick is preferred whenever there is one.
+   */
+  pageTick(): void;
   /** The network is back. */
   online(): void;
   /** The account's mailbox record changed, on this device or by the account's settings. */
@@ -112,6 +121,8 @@ export function wireMail(ports: WirePorts): MailWiring {
   const transport = shellTransport({ shell, mailbox: held, now: ports.now });
   /** What hears the minute tick: the session that runs, to keep its lease. */
   const ticking = new Set<() => void>();
+  /** When the shell last sent a tick; the page's clock stands in when it has not for a while. */
+  let lastShellTick = Number.NEGATIVE_INFINITY;
 
   const session = async (signal: AbortSignal): Promise<SessionEnd> => {
     const account = ports.account();
@@ -151,12 +162,14 @@ export function wireMail(ports: WirePorts): MailWiring {
     now: ports.now,
   });
 
-  /** Ends a mailbox on this device. */
-  const endHere = (id: string): Promise<void> =>
-    endMailbox(
+  /** Ends a mailbox on this device. The shell closes its connection, so the page forgets it too. */
+  const endHere = (id: string): Promise<void> => {
+    transport.forget?.();
+    return endMailbox(
       { native: shell, stop: () => scheduler.stop(), release: () => ports.lease.release(leaseName({ id })) },
       id,
     );
+  };
 
   const recordChanged = async (): Promise<void> => {
     const now = held()?.id;
@@ -218,9 +231,17 @@ export function wireMail(ports: WirePorts): MailWiring {
     },
     tick(mailboxId) {
       if (mailboxId === held()?.id) {
+        lastShellTick = ports.now();
         ticking.forEach((run) => run());
         scheduler.tick();
       }
+    },
+    pageTick() {
+      if (!held() || ports.now() - lastShellTick < SHELL_TICK_GRACE_MS) {
+        return;
+      }
+      ticking.forEach((run) => run());
+      scheduler.tick();
     },
     online: () => scheduler.trigger("online"),
     recordChanged,

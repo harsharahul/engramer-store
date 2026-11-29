@@ -83,6 +83,8 @@ export interface SessionEnd {
 export interface MailTransport {
   /** Connects where that is needed, and answers the folder the mailbox is read from. */
   open(): Promise<MailFolder>;
+  /** Forgets the connection it holds, so the next open makes a new one. Optional: a test's mailbox has none. */
+  forget?(): void;
   listNew(after: number, limit: number): Promise<MailListed[]>;
   listOlder(before: number, sinceMs: number, limit: number): Promise<MailListed[]>;
   fetch(uid: number, offset: number, len: number): Promise<Uint8Array>;
@@ -881,6 +883,9 @@ export function shellTransport(deps: {
     listNew: (after, limit) => step((id) => shell.listNew(id, after, limit)),
     listOlder: (before, sinceMs, limit) => step((id) => shell.listOlder(id, before, sinceMs, limit)),
     fetch: (uid, offset, len) => step((id) => shell.fetch(id, uid, offset, len)),
+    forget() {
+      opened = undefined;
+    },
     async close() {
       const id = opened?.id ?? mailbox()?.id;
       opened = undefined;

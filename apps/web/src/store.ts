@@ -1766,6 +1766,10 @@ export const useStore = create<StoreState>((set, get) => {
   if (typeof window !== "undefined") {
     void onMailChanged((mailboxId) => mailWiring.changed(mailboxId)).catch(() => {});
     void onMailTick((mailboxId) => mailWiring.tick(mailboxId)).catch(() => {});
+    // The shell ticks only while it watches a connection: the page's own
+    // clock stands in before one is open, after one failed, and after a
+    // sign-out, so a retry that is promised happens.
+    setInterval(() => mailWiring.pageTick(), 60_000);
     if (typeof window.addEventListener === "function") {
       window.addEventListener("online", () => mailWiring.online());
     }
