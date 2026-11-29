@@ -1,13 +1,18 @@
 /**
- * Imports mail from .eml and .mbox files into the vault.
+ * Stores mail in the vault: messages imported from .eml and .mbox files,
+ * and messages fetched from a mailbox.
  *
- * One finite pass over the messages in the files it is given: each message
- * becomes an email record in Mail/Imported, and each attachment a file in
- * Mail/Imported/Attachments/<year> that names its email. A message already
- * in the vault (same Message-ID, or the same fallback key) is counted and
- * left alone, so importing a file twice, or again after Stop, stores
- * nothing twice. An attachment already in the vault (same digest) is
- * linked, not stored again.
+ * One path stores a message, wherever it came from (`mailIngest`): the
+ * message becomes an email record in its folder under Mail, and each
+ * attachment a file in that folder's Attachments/<year> that names its
+ * email. A message already in the vault (same Message-ID, or the same
+ * fallback key) is counted and left alone, so importing a file twice,
+ * importing what was fetched, or fetching what was imported stores nothing
+ * twice. An attachment already in the vault (same digest) is linked, not
+ * stored again.
+ *
+ * `importMail` is one finite pass over the messages in the files it is
+ * given, into Mail/Imported.
  */
 
 import type { MailMeta } from "@engramer/crypto";
@@ -18,7 +23,9 @@ import { parseMessage, type ParsedMessage } from "../intel/mime";
 import type { UploadSource } from "../transfer";
 import { EMAIL_MIME } from "./kind";
 import { splitMbox } from "./mbox";
-import { buildEmail } from "./record";
+import { buildEmail, type MessageOrigin } from "./record";
+
+export type { MessageOrigin } from "./record";
 
 /** Messages larger than this are skipped and named in the report. */
 export const MESSAGE_MAX = 50 * 1024 * 1024;
@@ -26,7 +33,6 @@ export const MESSAGE_MAX = 50 * 1024 * 1024;
 export const MAIL_IN_FLIGHT = 2;
 
 const RECORDS_FOLDER = ["Mail", "Imported"];
-const ATTACHMENTS_FOLDER = [...RECORDS_FOLDER, "Attachments"];
 
 export interface ImportReport {
   imported: number;
@@ -58,6 +64,18 @@ export interface ImportTarget {
   finish(title: string, detail?: string): void;
   /** The message parser; the worker-backed one unless a caller says otherwise. */
   parse?(raw: Uint8Array): Promise<ParsedMessage>;
+}
+
+/** The one path that stores a message, for an import and for a fetch alike. */
+export interface MailIngest {
+  /** Stores one message; resolves with what happened to it. A skipped message is named in the report. */
+  ingest(raw: Uint8Array, from: MessageOrigin, fallbackName: string): Promise<"stored" | "present" | "skipped">;
+  /** Whether the library already holds this Message-ID (or fallback key), in the Trash included. */
+  holds(key: string): boolean;
+  /** What this ingest stored, found present and skipped so far. */
+  report: ImportReport;
+  /** The dates that count, found in what this ingest stored: one the email and its attachment both state is one. */
+  dates(): number;
 }
 
 /** A file to upload, carrying the metadata the importer already knows. */
@@ -96,16 +114,33 @@ function shortReason(error: unknown): string {
   return text.length > 120 ? `${text.slice(0, 117)}...` : text;
 }
 
-export async function importMail(sources: UploadSource[], target: ImportTarget): Promise<ImportReport> {
+/**
+ * The key the library holds a message under, from its Message-ID header
+ * alone, so a fetch can skip a message before it asks for the body. A
+ * message with no Message-ID is known only by its content: undefined.
+ */
+export function dedupeKeyOfHeader(messageIdHeader: string | undefined): string | undefined {
+  const id = (messageIdHeader ?? "").replace(/\r?\n[ \t]+/g, " ").trim();
+  return id || undefined;
+}
+
+/**
+ * The path that stores messages into `folderPath` (the email records) and
+ * its Attachments/<year> folders. It reads what the account holds once,
+ * when it is made, and keeps that view current with what it stores.
+ * `progress` is told after each message, with the stored message's name.
+ */
+export function mailIngest(target: ImportTarget, folderPath: string[], progress: (current?: string) => void = () => {}): MailIngest {
   const parse = target.parse ?? parseMessage;
+  const attachmentsFolder = [...folderPath, "Attachments"];
   const report: ImportReport = { imported: 0, alreadyPresent: 0, skipped: [], attachments: 0, dates: 0 };
-  // What this run stored, to count the dates found in it at the end.
+  // What this ingest stored, to count the dates found in it.
   const stored = new Set<string>();
 
   // What this account already holds. Files other accounts share in do not
-  // count: a share can be revoked, so imported mail keeps its own copies.
+  // count: a share can be revoked, so stored mail keeps its own copies.
   // Emails count even in the Trash: a deleted email is not brought back by
-  // importing the same file again.
+  // importing or fetching the same message again.
   const keys = new Set<string>();
   const present = new Map<string, { id: string; mail: MailMeta }>();
   const byDigest = new Map<string, Promise<string>>();
@@ -122,7 +157,7 @@ export async function importMail(sources: UploadSource[], target: ImportTarget):
     }
   }
 
-  // Folders are created on first need, so an import that finds nothing new
+  // Folders are created on first need, so a run that finds nothing new
   // leaves no empty folders behind.
   const folders = new Map<string, Promise<string>>();
   const folder = (path: string[]) => {
@@ -135,24 +170,6 @@ export async function importMail(sources: UploadSource[], target: ImportTarget):
     }
     return pending;
   };
-
-  const controller = new AbortController();
-  const allEml = sources.every((s) => /\.eml$/i.test(s.name) || s.type === "message/rfc822");
-  target.begin({
-    kind: "importing",
-    title: "Importing mail",
-    done: 0,
-    // An mbox does not say how many messages it holds until it is read.
-    total: allEml ? sources.length : 0,
-    failed: 0,
-    stop: () => controller.abort(),
-  });
-  const progress = (current?: string) =>
-    target.update({
-      done: report.imported + report.alreadyPresent + report.skipped.length,
-      failed: report.skipped.length,
-      ...(current ? { current } : {}),
-    });
 
   /** Stores an email's attachments, or links the ones already here; answers their ids in order. */
   const storeAttachments = async (
@@ -174,7 +191,7 @@ export async function importMail(sources: UploadSource[], target: ImportTarget):
           if (file.size !== attachment.bytes.length) {
             throw new Error("the attachment's size changed on the way to upload");
           }
-          const saved = await target.store(file, await folder([...ATTACHMENTS_FOLDER, year]));
+          const saved = await target.store(file, await folder([...attachmentsFolder, year]));
           if (saved.digest && saved.digest !== attachment.digest) {
             throw new Error("the stored bytes differ from the attachment");
           }
@@ -202,29 +219,29 @@ export async function importMail(sources: UploadSource[], target: ImportTarget):
     return ids;
   };
 
-  const handle = async (raw: Uint8Array, sourceName: string, fallbackName: string) => {
+  const ingest: MailIngest["ingest"] = async (raw, from, fallbackName) => {
     const label = subjectOf(raw) || fallbackName;
     let parsed: ParsedMessage;
     try {
       parsed = await parse(raw);
     } catch (error) {
       report.skipped.push({ name: label, reason: `could not be read: ${shortReason(error)}` });
-      return;
+      return "skipped";
     }
     if (!readable(parsed)) {
       report.skipped.push({ name: label, reason: "not an email" });
-      return;
+      return "skipped";
     }
-    const built = buildEmail(parsed, raw, { label: sourceName });
+    const built = buildEmail(parsed, raw, from);
     if (keys.has(built.dedupeKey)) {
       report.alreadyPresent++;
-      // An earlier import that stored the email but not all of its files
+      // An earlier run that stored the email but not all of its files
       // (a dropped connection, a closed tab) is finished now. A complete
       // email is left alone: its list never shrinks, so an attachment the
       // owner deleted since is not stored again.
       const existing = present.get(built.dedupeKey);
       if (existing && existing.mail.attachmentIds.length < built.attachments.length) {
-        // Once per run, even when the export holds the message twice.
+        // Once per run, even when the source holds the message twice.
         present.delete(built.dedupeKey);
         const ids = await storeAttachments(existing.id, built, label);
         const before = existing.mail.attachmentIds;
@@ -233,7 +250,7 @@ export async function importMail(sources: UploadSource[], target: ImportTarget):
         }
       }
       progress();
-      return;
+      return "present";
     }
     // Claimed before any await, so the same message twice in flight is
     // stored once.
@@ -248,12 +265,12 @@ export async function importMail(sources: UploadSource[], target: ImportTarget):
         date || Date.now(),
         { mail: built.meta },
       );
-      recordId = (await target.store(record, await folder(RECORDS_FOLDER))).id;
+      recordId = (await target.store(record, await folder(folderPath))).id;
       stored.add(recordId);
     } catch (error) {
       keys.delete(built.dedupeKey);
       report.skipped.push({ name: label, reason: `could not be stored: ${shortReason(error)}` });
-      return;
+      return "skipped";
     }
     report.imported++;
 
@@ -262,7 +279,42 @@ export async function importMail(sources: UploadSource[], target: ImportTarget):
       await target.setMail(recordId, { ...built.meta, attachmentIds: ids });
     }
     progress(built.record.subject || built.name);
+    return "stored";
   };
+
+  const dates = () => {
+    // A date the email and its attachment both state is one new date.
+    const storedFiles = [...target.files()]
+      .filter((file) => stored.has(file.id))
+      .map((file) => ({ id: file.id, tags: [], facts: file.facts ?? [], trashed: false }));
+    return new Set(
+      itemsOf(storedFiles, Date.now(), { name: "all" }).map(({ fact }) => `${fact.kind}|${fact.value}|${fact.time ?? ""}`),
+    ).size;
+  };
+
+  return { ingest, holds: (key) => keys.has(key), report, dates };
+}
+
+export async function importMail(sources: UploadSource[], target: ImportTarget): Promise<ImportReport> {
+  const controller = new AbortController();
+  const allEml = sources.every((s) => /\.eml$/i.test(s.name) || s.type === "message/rfc822");
+  target.begin({
+    kind: "importing",
+    title: "Importing mail",
+    done: 0,
+    // An mbox does not say how many messages it holds until it is read.
+    total: allEml ? sources.length : 0,
+    failed: 0,
+    stop: () => controller.abort(),
+  });
+  const progress = (current?: string) =>
+    target.update({
+      done: report.imported + report.alreadyPresent + report.skipped.length,
+      failed: report.skipped.length,
+      ...(current ? { current } : {}),
+    });
+  const mail = mailIngest(target, RECORDS_FOLDER, progress);
+  const report = mail.report;
 
   const inFlight = new Set<Promise<void>>();
   for (const source of sources) {
@@ -281,7 +333,9 @@ export async function importMail(sources: UploadSource[], target: ImportTarget):
             return;
           }
           const name = `Message ${index + 1} in ${source.name}`;
-          const job: Promise<void> = handle(raw, source.name, name)
+          const job: Promise<void> = mail
+            .ingest(raw, { kind: "import", label: source.name }, name)
+            .then(() => undefined)
             .catch((error: unknown) => {
               report.skipped.push({ name, reason: shortReason(error) });
             })
@@ -310,14 +364,7 @@ export async function importMail(sources: UploadSource[], target: ImportTarget):
   }
   await Promise.all(inFlight);
 
-  // A date the email and its attachment both state is one new date.
-  const storedFiles = [...target.files()]
-    .filter((file) => stored.has(file.id))
-    .map((file) => ({ id: file.id, tags: [], facts: file.facts ?? [], trashed: false }));
-  const dates = new Set(
-    itemsOf(storedFiles, Date.now(), { name: "all" }).map(({ fact }) => `${fact.kind}|${fact.value}|${fact.time ?? ""}`),
-  );
-  report.dates = dates.size;
+  report.dates = mail.dates();
 
   const said = describeImport(report, controller.signal.aborted);
   target.finish(said.title, said.detail);
