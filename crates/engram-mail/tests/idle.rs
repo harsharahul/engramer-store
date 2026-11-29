@@ -169,6 +169,8 @@ async fn a_server_that_never_answers_idle_is_a_timeout() {
         wait_for_mail(&mut session, &Notify::new()).await,
         Err(MailError::Timeout("idle"))
     );
+    // The command is still in flight, so the session is over.
+    assert_eq!(session.examine("INBOX").await, Err(MailError::Closed));
 }
 
 #[tokio::test(start_paused = true)]
@@ -184,4 +186,84 @@ async fn a_server_that_never_ends_the_wait_is_a_timeout() {
         wait_for_mail(&mut session, &Notify::new()).await,
         Err(MailError::Timeout("idle"))
     );
+    assert_eq!(
+        wait_for_mail(&mut session, &Notify::new()).await,
+        Err(MailError::Closed)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_the_caller_drops_ends_the_session() {
+    let mut steps = login_steps();
+    steps.push(expect("IDLE", "+ idling\r\n"));
+    let server = serve(steps);
+    let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
+    let stop = Notify::new();
+    let dropped =
+        tokio::time::timeout(Duration::from_secs(5), wait_for_mail(&mut session, &stop)).await;
+    assert!(dropped.is_err());
+    // The server still waits: a command sent now would not be read as one.
+    assert_eq!(session.examine("INBOX").await, Err(MailError::Closed));
+}
+
+#[tokio::test]
+async fn mail_that_arrived_during_a_listing_is_new_mail_without_a_wait() {
+    let mut steps = login_steps();
+    // The server tells of a new message while it answers the search, too
+    // late for the search to hold it.
+    steps.push(expect(
+        "UID SEARCH UID 5:*",
+        "* 173 EXISTS\r\n* SEARCH 4\r\n{tag} OK SEARCH completed\r\n",
+    ));
+    steps.push(expect("IDLE", "+ idling\r\n"));
+    steps.push(done());
+    let server = serve(steps);
+    let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
+    assert_eq!(session.list_new(4, 10).await.expect("lists"), vec![]);
+    let stop = Notify::new();
+    assert_eq!(
+        wait_for_mail(&mut session, &stop).await,
+        Ok(Waited::NewMail)
+    );
+    assert!(!server.transcript.has("IDLE"));
+    // It is told once: the next wait is a wait.
+    stop.notify_one();
+    assert_eq!(
+        wait_for_mail(&mut session, &stop).await,
+        Ok(Waited::Stopped)
+    );
+    assert!(server.transcript.has("IDLE"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn mail_that_arrives_as_the_wait_begins_is_new_mail_at_once() {
+    let mut steps = login_steps();
+    steps.push(expect("IDLE", "* 173 EXISTS\r\n+ idling\r\n"));
+    steps.push(done());
+    let server = serve(steps);
+    let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
+    let started = Instant::now();
+    assert_eq!(
+        wait_for_mail(&mut session, &Notify::new()).await,
+        Ok(Waited::NewMail)
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+#[tokio::test]
+async fn the_count_a_folder_opens_with_is_not_new_mail() {
+    let mut steps = login_steps();
+    steps.push(expect("EXAMINE", EXAMINED));
+    steps.push(expect("IDLE", "+ idling\r\n"));
+    steps.push(done());
+    let server = serve(steps);
+    let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
+    session.examine("INBOX").await.expect("opens the folder");
+    let stop = Notify::new();
+    stop.notify_one();
+    assert_eq!(
+        wait_for_mail(&mut session, &stop).await,
+        Ok(Waited::Stopped)
+    );
+    assert!(server.transcript.has("IDLE"));
 }

@@ -2,7 +2,7 @@
 
 mod support;
 
-use engram_mail::{Login, MailError, Session};
+use engram_mail::{Folder, Login, MailError, Session};
 use support::{expect, greeting, login_steps, serve, Step};
 
 const LOGIN: Login<'static> = Login {
@@ -81,6 +81,78 @@ async fn a_server_that_never_answers_a_command_is_a_timeout() {
     let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
     let late = session.examine("INBOX").await.expect_err("times out");
     assert_eq!(late, MailError::Timeout("examine"));
+    // The command is still in flight, so the session is over.
+    assert_eq!(session.examine("INBOX").await, Err(MailError::Closed));
+}
+
+#[tokio::test]
+async fn a_throttled_folder_is_throttled_not_absent() {
+    let mut steps = login_steps();
+    steps.push(expect("EXAMINE", "{tag} NO [THROTTLED] slow down\r\n"));
+    steps.push(expect("EXAMINE", EXAMINED));
+    let server = serve(steps);
+    let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
+    assert_eq!(
+        session.examine("INBOX").await,
+        Err(MailError::Throttled {
+            retry_after_s: None
+        })
+    );
+    // The session goes on.
+    session.examine("INBOX").await.expect("opens the folder");
+}
+
+#[tokio::test]
+async fn a_warning_while_a_folder_opens_does_not_read_as_an_absent_folder() {
+    let mut steps = login_steps();
+    steps.push(expect(
+        "EXAMINE",
+        "* NO [ALERT] Mailbox is at 95% of quota\r\n* 172 EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n{tag} OK [READ-ONLY] EXAMINE completed\r\n",
+    ));
+    let server = serve(steps);
+    let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
+    assert_eq!(
+        session.examine("INBOX").await,
+        Ok(Folder {
+            name: "INBOX".to_string(),
+            uid_validity: 7,
+            exists: 172
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_while_a_folder_opens_is_closed() {
+    let stated = "* 172 EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n";
+    let mut steps = login_steps();
+    steps.push(Step::CutAfter {
+        command: "EXAMINE",
+        reply: format!("{stated}{{tag}} OK [READ-ONLY] EXAMINE completed\r\n").into_bytes(),
+        keep: stated.len(),
+    });
+    let server = serve(steps);
+    let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
+    // The folder is open only with the server's last word on it.
+    assert_eq!(session.examine("INBOX").await, Err(MailError::Closed));
+}
+
+#[tokio::test]
+async fn a_folder_name_is_quoted_and_cannot_carry_a_second_command() {
+    let mut steps = login_steps();
+    steps.push(expect("EXAMINE \"Work \\\"2026\\\" \\\\ taxes\"", EXAMINED));
+    let server = serve(steps);
+    let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
+    assert_eq!(
+        session.examine("INBOX\r\na9 NOOP").await,
+        Err(MailError::Protocol(
+            "the folder's name holds a character that cannot be sent"
+        ))
+    );
+    assert!(!server.transcript.has("EXAMINE"));
+    session
+        .examine("Work \"2026\" \\ taxes")
+        .await
+        .expect("opens the folder");
 }
 
 #[tokio::test]

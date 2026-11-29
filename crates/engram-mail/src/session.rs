@@ -7,8 +7,8 @@ use async_imap::error::Error as ImapError;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
 
-use crate::answer::ask;
-use crate::error::{command_error, login_error, MailError};
+use crate::answer::{ask, Answer, Failed};
+use crate::error::{login_error, MailError};
 
 /// The server's greeting, as part of connecting.
 const GREETING: Duration = Duration::from_secs(20);
@@ -32,23 +32,50 @@ pub struct Folder {
     pub exists: u32,
 }
 
-/// A logged-in connection. Every step has a deadline; after a deadline or a
-/// lost connection the session is over and every further step is `Closed`.
+/// A logged-in connection. Every step has a deadline. The session is over
+/// after a deadline, after a lost connection, after an answer that could
+/// not be read to its end, and when the caller drops a step before it
+/// ends: in each case a command may still be in flight, and its answer
+/// must never read as the answer to the next one. Every further step is
+/// then `Closed`, and the caller connects again.
 pub struct Session<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> {
-    /// None once the session is over.
-    inner: Option<async_imap::Session<S>>,
+    /// None once the session is over, and for the length of each step.
+    conn: Option<async_imap::Session<S>>,
     /// Whether the server speaks Gmail's extensions (its own message ids).
     gmail: bool,
+    /// Whether the open folder grew since the caller last waited for mail.
+    grew: bool,
+}
+
+/// How the server ended a command that it answered to the last line.
+pub(crate) enum Said {
+    Ok(Answer),
+    No,
+    Bad,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> fmt::Debug for Session<S> {
     /// Says only whether the session is alive: the stream is the caller's.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
-            .field("alive", &self.inner.is_some())
+            .field("alive", &self.conn.is_some())
             .field("gmail", &self.gmail)
             .finish()
     }
+}
+
+/// A folder's name as a quoted string. A line end cannot be sent inside
+/// one, and would begin a command of its own.
+fn quoted(folder: &str) -> Result<String, MailError> {
+    if folder.contains(['\r', '\n', '\0']) {
+        return Err(MailError::Protocol(
+            "the folder's name holds a character that cannot be sent",
+        ));
+    }
+    Ok(format!(
+        "\"{}\"",
+        folder.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Session<S> {
@@ -61,27 +88,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Session<S> {
             Ok(Ok(Some(_))) => {}
             Ok(Ok(None)) | Ok(Err(_)) => return Err(MailError::Closed),
         }
-        let inner = match timeout(COMMAND, client.login(login.user, login.secret)).await {
+        let mut conn = match timeout(COMMAND, client.login(login.user, login.secret)).await {
             Err(_) => return Err(MailError::Timeout("login")),
-            Ok(Ok(session)) => session,
+            Ok(Ok(conn)) => conn,
             Ok(Err((error, _client))) => return Err(login_error(error)),
         };
-        let mut session = Session {
-            inner: Some(inner),
-            gmail: false,
-        };
-        let capabilities = {
-            let inner = session.live()?;
-            timeout(COMMAND, inner.capabilities()).await
-        };
-        match capabilities {
-            Err(_) => return Err(session.over(MailError::Timeout("capability"))),
-            Ok(Err(error)) => {
-                return Err(session.failed(error, "the server did not state what it can do"))
+        let gmail = match timeout(COMMAND, conn.capabilities()).await {
+            Err(_) => return Err(MailError::Timeout("capability")),
+            Ok(Err(ImapError::Io(_) | ImapError::ConnectionLost)) => return Err(MailError::Closed),
+            Ok(Err(_)) => {
+                return Err(MailError::Protocol(
+                    "the server did not state what it can do",
+                ))
             }
-            Ok(Ok(capabilities)) => session.gmail = capabilities.has_str("X-GM-EXT-1"),
-        }
-        Ok(session)
+            Ok(Ok(capabilities)) => capabilities.has_str("X-GM-EXT-1"),
+        };
+        Ok(Session {
+            conn: Some(conn),
+            gmail,
+            grew: false,
+        })
     }
 
     /// Whether the server states Gmail's own id for each message.
@@ -93,51 +119,99 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Session<S> {
     /// flag and never by its name, which follows the account's language.
     /// None where the server has no such folder.
     pub async fn all_mail(&mut self) -> Result<Option<String>, MailError> {
-        let inner = self.live()?;
-        match timeout(COMMAND, ask(inner, "LIST \"\" \"*\"")).await {
-            Err(_) => Err(self.over(MailError::Timeout("list"))),
-            Ok(Err(error)) => Err(self.failed(error, "the server refused to list the folders")),
-            Ok(Ok(answer)) => Ok(answer.all_mail),
-        }
+        let answer = self
+            .ask(
+                COMMAND,
+                "list",
+                "the server refused to list the folders",
+                "LIST \"\" \"*\"",
+            )
+            .await?;
+        Ok(answer.all_mail)
     }
 
     /// Opens a folder read-only (EXAMINE). Nothing in it can change through
     /// this session.
     pub async fn examine(&mut self, folder: &str) -> Result<Folder, MailError> {
-        let inner = self.live()?;
-        match timeout(COMMAND, inner.examine(folder)).await {
-            Err(_) => Err(self.over(MailError::Timeout("examine"))),
-            Ok(Err(ImapError::No(_))) => Err(MailError::NoSuchFolder(folder.to_string())),
-            Ok(Err(error)) => Err(self.failed(error, "the server refused to open the folder")),
-            Ok(Ok(mailbox)) => match mailbox.uid_validity {
-                Some(uid_validity) => Ok(Folder {
-                    name: folder.to_string(),
-                    uid_validity,
-                    exists: mailbox.exists,
-                }),
-                None => Err(MailError::Protocol("the folder states no UIDVALIDITY")),
-            },
+        let command = format!("EXAMINE {}", quoted(folder)?);
+        let answer = match self.say(COMMAND, "examine", &command).await? {
+            Said::Ok(answer) => answer,
+            Said::No => return Err(MailError::NoSuchFolder(folder.to_string())),
+            Said::Bad => return Err(MailError::Protocol("the server refused to open the folder")),
+        };
+        // What a folder holds as it opens is not news.
+        self.grew = false;
+        match answer.uid_validity {
+            Some(uid_validity) => Ok(Folder {
+                name: folder.to_string(),
+                uid_validity,
+                exists: answer.exists.unwrap_or(0),
+            }),
+            None => Err(MailError::Protocol("the folder states no UIDVALIDITY")),
         }
     }
 
-    /// The connection, while the session is alive.
-    pub(crate) fn live(&mut self) -> Result<&mut async_imap::Session<S>, MailError> {
-        self.inner.as_mut().ok_or(MailError::Closed)
+    /// Takes the connection out of the session for the length of a step.
+    /// The step hands it back with `keep` only when the server has
+    /// answered to the last line. On any other end, also when the caller
+    /// drops the step, the connection goes with it and the session is over.
+    pub(crate) fn take(&mut self) -> Result<async_imap::Session<S>, MailError> {
+        self.conn.take().ok_or(MailError::Closed)
     }
 
-    /// Ends the session and hands the error back: after a deadline a
-    /// command may still be in flight, so nothing more can be asked.
-    pub(crate) fn over(&mut self, error: MailError) -> MailError {
-        self.inner = None;
-        error
+    /// Hands back a connection with no command in flight.
+    pub(crate) fn keep(&mut self, conn: async_imap::Session<S>) {
+        self.conn = Some(conn);
     }
 
-    /// A failed command in this crate's terms; a lost connection ends the session.
-    pub(crate) fn failed(&mut self, error: ImapError, refused: &'static str) -> MailError {
-        let error = command_error(error, refused);
-        if error == MailError::Closed {
-            self.inner = None;
+    /// Notes that the server told of a new message.
+    pub(crate) fn note_news(&mut self) {
+        self.grew = true;
+    }
+
+    /// Whether the server told of a new message since this was last asked.
+    pub(crate) fn take_news(&mut self) -> bool {
+        std::mem::take(&mut self.grew)
+    }
+
+    /// Sends one command and reads its answer under a deadline.
+    pub(crate) async fn say(
+        &mut self,
+        limit: Duration,
+        step: &'static str,
+        command: &str,
+    ) -> Result<Said, MailError> {
+        let mut conn = self.take()?;
+        let said = match timeout(limit, ask(&mut conn, command)).await {
+            Err(_) => return Err(MailError::Timeout(step)),
+            Ok(Err(Failed::Lost(error))) => return Err(error),
+            Ok(Err(Failed::No { throttled: true })) => Err(MailError::Throttled {
+                retry_after_s: None,
+            }),
+            Ok(Err(Failed::No { throttled: false })) => Ok(Said::No),
+            Ok(Err(Failed::Bad)) => Ok(Said::Bad),
+            Ok(Ok(answer)) => {
+                if answer.exists.is_some() {
+                    self.note_news();
+                }
+                Ok(Said::Ok(answer))
+            }
+        };
+        self.keep(conn);
+        said
+    }
+
+    /// Sends one command whose refusal is an error in the crate's own words.
+    pub(crate) async fn ask(
+        &mut self,
+        limit: Duration,
+        step: &'static str,
+        refused: &'static str,
+        command: &str,
+    ) -> Result<Answer, MailError> {
+        match self.say(limit, step, command).await? {
+            Said::Ok(answer) => Ok(answer),
+            Said::No | Said::Bad => Err(MailError::Protocol(refused)),
         }
-        error
     }
 }

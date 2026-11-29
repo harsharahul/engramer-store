@@ -23,6 +23,8 @@ pub enum MailError {
     Throttled { retry_after_s: Option<u32> },
     /// The mailbox has no such folder.
     NoSuchFolder(String),
+    /// The folder does not hold the message: it went since it was listed.
+    NoSuchMessage,
     /// The named step got no answer in its time.
     Timeout(&'static str),
     /// The server answered in a way this client cannot act on; the words
@@ -54,6 +56,7 @@ impl fmt::Display for MailError {
                 retry_after_s: None,
             } => write!(f, "the mail server asks to come back later"),
             MailError::NoSuchFolder(folder) => write!(f, "the mailbox has no folder {folder}"),
+            MailError::NoSuchMessage => write!(f, "the folder no longer holds the message"),
             MailError::Timeout(step) => {
                 write!(f, "the mail server did not answer in time ({step})")
             }
@@ -81,19 +84,6 @@ pub(crate) fn says_throttled(text: &str) -> bool {
     ]
     .iter()
     .any(|word| text.contains(word))
-}
-
-/// The error for a command that failed, in this crate's terms. `refused`
-/// names what the server said no to; the server's own text goes nowhere.
-pub(crate) fn command_error(error: ImapError, refused: &'static str) -> MailError {
-    match error {
-        ImapError::Io(_) | ImapError::ConnectionLost => MailError::Closed,
-        ImapError::No(text) if says_throttled(&text) => MailError::Throttled {
-            retry_after_s: None,
-        },
-        ImapError::No(_) | ImapError::Bad(_) => MailError::Protocol(refused),
-        _ => MailError::Protocol("the answer could not be read"),
-    }
 }
 
 /// The error for a refused login.

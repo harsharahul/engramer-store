@@ -2,9 +2,10 @@
 
 mod support;
 
+use std::time::Duration;
+
 use engram_mail::{Listed, Login, MailError, Session, RANGE_MAX};
 use support::{expect, expect_bytes, gmail_login_steps, listed, login_steps, serve, Step};
-use tokio::io::DuplexStream;
 
 const LOGIN: Login<'static> = Login {
     user: "sam@example.com",
@@ -15,7 +16,7 @@ const LOGIN: Login<'static> = Login {
 const JULY_17: i64 = 1_784_256_265_000;
 const DAY: i64 = 86_400_000;
 
-async fn open(steps: Vec<Step>) -> (Session<DuplexStream>, support::Transcript) {
+async fn open(steps: Vec<Step>) -> (Session<support::Stream>, support::Transcript) {
     let server = serve(steps);
     let session = Session::open(server.stream, LOGIN).await.expect("logs in");
     (session, server.transcript)
@@ -383,6 +384,251 @@ async fn a_body_that_never_arrives_is_a_timeout() {
         session.fetch_range(7, 0, 1000).await,
         Err(MailError::Timeout("body"))
     );
+    // The command is still in flight, so the session is over.
+    assert_eq!(
+        session.fetch_range(7, 0, 1000).await,
+        Err(MailError::Closed)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_timeout_the_session_is_over() {
+    // A search that gets no answer.
+    let mut steps = login_steps();
+    steps.push(Step::Stall);
+    let (mut session, _) = open(steps).await;
+    assert_eq!(
+        session.list_new(1, 10).await,
+        Err(MailError::Timeout("search"))
+    );
+    assert_eq!(session.list_new(1, 10).await, Err(MailError::Closed));
+    // A listing that gets none.
+    let mut steps = login_steps();
+    steps.push(expect(
+        "UID SEARCH",
+        "* SEARCH 2\r\n{tag} OK SEARCH completed\r\n",
+    ));
+    steps.push(Step::Stall);
+    let (mut session, _) = open(steps).await;
+    assert_eq!(
+        session.list_new(1, 10).await,
+        Err(MailError::Timeout("list"))
+    );
+    assert_eq!(session.fetch_range(2, 0, 10).await, Err(MailError::Closed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_the_caller_gives_up_on_ends_the_session() {
+    let mut steps = login_steps();
+    steps.push(Step::Stall);
+    let (mut session, _) = open(steps).await;
+    let given_up =
+        tokio::time::timeout(Duration::from_secs(1), session.fetch_range(7, 0, 10)).await;
+    assert!(given_up.is_err());
+    // The command is still in flight: its answer must never read as the
+    // answer to the next step.
+    assert_eq!(session.fetch_range(7, 10, 10).await, Err(MailError::Closed));
+}
+
+#[tokio::test]
+async fn after_a_throttle_the_session_goes_on() {
+    let mut steps = login_steps();
+    steps.push(expect("UID FETCH 7 ", "{tag} NO [THROTTLED] slow down\r\n"));
+    steps.push(body_server(message(100)));
+    let (mut session, _) = open(steps).await;
+    assert_eq!(
+        session.fetch_range(7, 0, 10).await,
+        Err(MailError::Throttled {
+            retry_after_s: None
+        })
+    );
+    assert_eq!(
+        session.fetch_range(7, 0, 10).await.expect("fetches"),
+        message(100)[..10].to_vec()
+    );
+}
+
+#[tokio::test]
+async fn a_flag_change_told_before_the_body_does_not_read_as_an_empty_range() {
+    // Another device opens the message while it is fetched, and the server
+    // tells of the flag first.
+    let mut steps = login_steps();
+    steps.push(expect_bytes(
+        "UID FETCH 7 ",
+        b"* 1 FETCH (UID 7 FLAGS (\\Seen))\r\n* 1 FETCH (UID 7 BODY[]<0> {5}\r\nHELLO)\r\n{tag} OK FETCH completed\r\n".to_vec(),
+    ));
+    let (mut session, _) = open(steps).await;
+    assert_eq!(session.fetch_range(7, 0, 5).await, Ok(b"HELLO".to_vec()));
+}
+
+#[tokio::test]
+async fn an_answer_without_the_range_is_an_error_and_never_an_empty_range() {
+    let mut steps = login_steps();
+    steps.push(expect(
+        "UID FETCH 7 ",
+        "* 1 FETCH (UID 7 FLAGS (\\Seen))\r\n{tag} OK FETCH completed\r\n",
+    ));
+    // The server holds no bytes for the range.
+    steps.push(expect(
+        "UID FETCH 7 ",
+        "* 1 FETCH (UID 7 BODY[]<0> NIL)\r\n{tag} OK FETCH completed\r\n",
+    ));
+    steps.push(body_server(message(100)));
+    let (mut session, _) = open(steps).await;
+    assert_eq!(
+        session.fetch_range(7, 0, 5).await,
+        Err(MailError::Protocol(
+            "the server did not send the range asked for"
+        ))
+    );
+    assert_eq!(
+        session.fetch_range(7, 0, 5).await,
+        Err(MailError::Protocol(
+            "the server sent no bytes for the range"
+        ))
+    );
+    // The answers were read to their end, so the session goes on.
+    assert_eq!(
+        session.fetch_range(7, 0, 5).await.expect("fetches"),
+        message(100)[..5].to_vec()
+    );
+}
+
+#[tokio::test]
+async fn bytes_from_another_place_in_the_message_are_refused() {
+    let from_the_start =
+        b"* 1 FETCH (UID 7 BODY[]<0> {5}\r\nHELLO)\r\n{tag} OK FETCH completed\r\n".to_vec();
+    // A server may leave the origin out, which says the first byte.
+    let no_origin =
+        b"* 1 FETCH (UID 7 BODY[] {5}\r\nHELLO)\r\n{tag} OK FETCH completed\r\n".to_vec();
+    let mut steps = login_steps();
+    steps.push(expect_bytes("UID FETCH 7 ", from_the_start));
+    steps.push(expect_bytes("UID FETCH 7 ", no_origin.clone()));
+    steps.push(expect_bytes("UID FETCH 7 ", no_origin));
+    let (mut session, _) = open(steps).await;
+    let refused = Err(MailError::Protocol(
+        "the server did not send the range asked for",
+    ));
+    assert_eq!(session.fetch_range(7, 100, 5).await, refused);
+    assert_eq!(session.fetch_range(7, 100, 5).await, refused);
+    assert_eq!(session.fetch_range(7, 0, 5).await, Ok(b"HELLO".to_vec()));
+}
+
+#[tokio::test]
+async fn a_message_described_over_two_lines_is_one_message() {
+    let mut steps = login_steps();
+    steps.push(expect(
+        "UID SEARCH UID 8:*",
+        "* SEARCH 8 9\r\n{tag} OK SEARCH completed\r\n",
+    ));
+    let header = "Message-ID: <split@example.com>\r\n\r\n";
+    steps.push(expect(
+        "UID FETCH 8:9 ",
+        &format!(
+            "* 1 FETCH (UID 8 RFC822.SIZE 10)\r\n* 1 FETCH (INTERNALDATE \"17-Jul-2026 02:44:25 +0000\" BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n{header})\r\n{}{{tag}} OK FETCH completed\r\n",
+            header.len(),
+            listed(
+                2,
+                9,
+                20,
+                "17-Jul-2026 02:44:25 +0000",
+                Some("<nine@example.com>"),
+                ""
+            ),
+        ),
+    ));
+    let (mut session, _) = open(steps).await;
+    let new = session.list_new(7, 10).await.expect("lists");
+    assert_eq!(
+        new,
+        vec![
+            Listed {
+                uid: 8,
+                size: 10,
+                internal_date_ms: JULY_17,
+                message_id: Some("<split@example.com>".to_string()),
+                gm_msgid: None
+            },
+            Listed {
+                uid: 9,
+                size: 20,
+                internal_date_ms: JULY_17,
+                message_id: Some("<nine@example.com>".to_string()),
+                gm_msgid: None
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_listing_never_leaves_a_message_out_without_a_word() {
+    let search = "* SEARCH 8 9\r\n{tag} OK SEARCH completed\r\n";
+    let nine = listed(
+        2,
+        9,
+        20,
+        "17-Jul-2026 02:44:25 +0000",
+        Some("<nine@example.com>"),
+        "",
+    );
+    let mut steps = login_steps();
+    // The server states no day of arrival for UID 8: the listing fails
+    // whole, so the caller's cursor cannot move past the message.
+    steps.push(expect("UID SEARCH UID 8:*", search));
+    steps.push(expect(
+        "UID FETCH 8:9 ",
+        &format!("* 1 FETCH (UID 8 RFC822.SIZE 10)\r\n{nine}{{tag}} OK FETCH completed\r\n"),
+    ));
+    // A message that went between the search and the listing is gone, and
+    // only then is it left out.
+    steps.push(expect("UID SEARCH UID 8:*", search));
+    steps.push(expect(
+        "UID FETCH 8:9 ",
+        &format!("{nine}{{tag}} OK FETCH completed\r\n"),
+    ));
+    let (mut session, _) = open(steps).await;
+    assert_eq!(
+        session.list_new(7, 10).await,
+        Err(MailError::Protocol(
+            "the server left out a message's size or the day it arrived"
+        ))
+    );
+    let new = session.list_new(7, 10).await.expect("lists");
+    assert_eq!(new.iter().map(|m| m.uid).collect::<Vec<_>>(), vec![9]);
+}
+
+#[tokio::test]
+async fn a_batch_that_lies_wholly_before_the_window_is_not_the_end_of_older_mail() {
+    let since = JULY_17 - 2 * DAY;
+    let mut steps = login_steps();
+    steps.push(expect(
+        "UID SEARCH UID 1:99 SINCE 14-Jul-2026",
+        "* SEARCH 90 91 97 98\r\n{tag} OK SEARCH completed\r\n",
+    ));
+    // The two newest arrived in the day before the window: mail that was
+    // moved into the folder keeps the day it first arrived.
+    steps.push(expect(
+        "UID FETCH 97:98 ",
+        &format!(
+            "{}{}{{tag}} OK FETCH completed\r\n",
+            listed(3, 97, 10, "14-Jul-2026 23:00:00 +0000", None, ""),
+            listed(4, 98, 10, "14-Jul-2026 23:30:00 +0000", None, ""),
+        ),
+    ));
+    steps.push(expect(
+        "UID FETCH 90:91 ",
+        &format!(
+            "{}{}{{tag}} OK FETCH completed\r\n",
+            listed(1, 90, 10, "16-Jul-2026 02:44:25 +0000", None, ""),
+            listed(2, 91, 10, "16-Jul-2026 02:44:25 +0000", None, ""),
+        ),
+    ));
+    let (mut session, _) = open(steps).await;
+    let older = session.list_older(100, since, 2).await.expect("lists");
+    assert_eq!(
+        older.iter().map(|m| m.uid).collect::<Vec<_>>(),
+        vec![91, 90]
+    );
 }
 
 #[tokio::test]
@@ -419,9 +665,18 @@ async fn a_message_that_is_gone_is_said_so() {
         "UID FETCH 7 ",
         b"{tag} OK FETCH completed\r\n".to_vec(),
     ));
+    // An answer for another message is not an answer for this one.
+    steps.push(expect_bytes(
+        "UID FETCH 7 ",
+        b"* 2 FETCH (UID 8 BODY[]<0> {5}\r\nHELLO)\r\n{tag} OK FETCH completed\r\n".to_vec(),
+    ));
     let (mut session, _) = open(steps).await;
     assert_eq!(
         session.fetch_range(7, 0, 1000).await,
-        Err(MailError::Protocol("the message is not in the folder"))
+        Err(MailError::NoSuchMessage)
+    );
+    assert_eq!(
+        session.fetch_range(7, 0, 1000).await,
+        Err(MailError::NoSuchMessage)
     );
 }

@@ -7,9 +7,7 @@ use std::fmt;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::time::timeout;
 
-use crate::answer::ask;
 use crate::error::MailError;
 use crate::session::Session;
 
@@ -161,14 +159,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Session<S> {
     }
 
     /// Messages with a UID below `before` that arrived at or after
-    /// `since_ms`, newest first; at most `limit` of the newest are looked at.
+    /// `since_ms`, newest first; at most `limit`. An empty answer says that
+    /// no message below `before` lies in the window.
     pub async fn list_older(
         &mut self,
         before: u32,
         since_ms: i64,
         limit: u32,
     ) -> Result<Vec<Listed>, MailError> {
-        if before <= 1 {
+        if before <= 1 || limit == 0 {
             return Ok(Vec::new());
         }
         // A search is by day, and a server counts days in its own zone: it
@@ -181,18 +180,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Session<S> {
             .filter(|uid| *uid < before)
             .collect();
         uids.sort_unstable_by(|a, b| b.cmp(a));
-        uids.truncate(limit as usize);
-        uids.reverse();
-        let mut listed = self.describe(&uids).await?;
-        listed.retain(|message| message.internal_date_ms >= since_ms);
-        listed.sort_by(|a, b| b.uid.cmp(&a.uid));
-        Ok(listed)
+        uids.dedup();
+        // The newest `limit` are looked at first. Where all of them arrived
+        // in the extra day, the next ones are looked at: a message keeps
+        // the day it first arrived when it is moved into a folder, so UIDs
+        // do not follow the days.
+        for newest in uids.chunks(limit as usize) {
+            let mut ascending = newest.to_vec();
+            ascending.reverse();
+            let mut listed = self.describe(&ascending).await?;
+            listed.retain(|message| message.internal_date_ms >= since_ms);
+            if !listed.is_empty() {
+                listed.sort_by(|a, b| b.uid.cmp(&a.uid));
+                return Ok(listed);
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// At most `len` bytes of a message from `offset`; fewer at its end, and
     /// none past it. `len` is at most `RANGE_MAX`, checked before anything
-    /// is asked of the server. The bytes are whole or there are none: a
-    /// connection that ends inside a range is `Closed`.
+    /// is asked of the server. The bytes are the ones asked for, whole, or
+    /// there are none: a connection that ends inside a range is `Closed`,
+    /// an answer that holds no bytes for this range of this message is an
+    /// error, and a message that is no longer in the folder is
+    /// `NoSuchMessage`.
     pub async fn fetch_range(
         &mut self,
         uid: u32,
@@ -208,39 +220,57 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Session<S> {
             ));
         }
         let command = format!("UID FETCH {uid} (UID BODY.PEEK[]<{offset}.{len}>)");
-        let inner = self.live()?;
-        match timeout(BODY, ask(inner, &command)).await {
-            Err(_) => Err(self.over(MailError::Timeout("body"))),
-            Ok(Err(error)) => Err(self.failed(error, "the server refused to send the message")),
-            Ok(Ok(answer)) => {
-                let body = answer
-                    .fetched
-                    .into_iter()
-                    .find(|message| message.uid == Some(uid))
-                    .map(|message| message.section.unwrap_or_default());
-                match body {
-                    None => Err(MailError::Protocol("the message is not in the folder")),
-                    Some(bytes) if bytes.len() > len as usize => Err(MailError::Protocol(
-                        "the server sent more than was asked for",
-                    )),
-                    Some(bytes) => Ok(bytes),
-                }
-            }
+        let mut answer = self
+            .ask(
+                BODY,
+                "body",
+                "the server refused to send the message",
+                &command,
+            )
+            .await?;
+        let Some(message) = answer.take(uid) else {
+            return Err(MailError::NoSuchMessage);
+        };
+        // The range is known by the byte it starts at. A server may leave
+        // that out only where the range starts at the first byte.
+        let range = message
+            .ranges
+            .into_iter()
+            .find(|range| range.origin == Some(offset) || (range.origin.is_none() && offset == 0));
+        match range {
+            None => Err(MailError::Protocol(
+                "the server did not send the range asked for",
+            )),
+            Some(range) => match range.bytes {
+                None => Err(MailError::Protocol(
+                    "the server sent no bytes for the range",
+                )),
+                Some(bytes) if bytes.len() > len as usize => Err(MailError::Protocol(
+                    "the server sent more than was asked for",
+                )),
+                Some(bytes) => Ok(bytes),
+            },
         }
     }
 
     /// The UIDs a search finds.
     async fn search(&mut self, query: &str) -> Result<Vec<u32>, MailError> {
         let command = format!("UID SEARCH {query}");
-        let inner = self.live()?;
-        match timeout(COMMAND, ask(inner, &command)).await {
-            Err(_) => Err(self.over(MailError::Timeout("search"))),
-            Ok(Err(error)) => Err(self.failed(error, "the server refused to search the folder")),
-            Ok(Ok(answer)) => Ok(answer.found),
-        }
+        let answer = self
+            .ask(
+                COMMAND,
+                "search",
+                "the server refused to search the folder",
+                &command,
+            )
+            .await?;
+        Ok(answer.found)
     }
 
-    /// What the server states about the messages with these UIDs (ascending).
+    /// What the server states about the messages with these UIDs
+    /// (ascending). A message that went since the search is left out; a
+    /// message the server tells of without its size or the day it arrived
+    /// fails the listing, so that no caller moves past a message it never saw.
     async fn describe(&mut self, uids: &[u32]) -> Result<Vec<Listed>, MailError> {
         if uids.is_empty() {
             return Ok(Vec::new());
@@ -251,28 +281,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Session<S> {
             "(UID RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
         };
         let command = format!("UID FETCH {} {wanted}", sequence_set(uids));
-        let inner = self.live()?;
-        match timeout(COMMAND, ask(inner, &command)).await {
-            Err(_) => Err(self.over(MailError::Timeout("list"))),
-            Ok(Err(error)) => Err(self.failed(error, "the server refused to list the messages")),
-            Ok(Ok(answer)) => Ok(answer
-                .fetched
-                .into_iter()
-                .filter_map(|message| {
-                    let (uid, size, internal_date_ms) =
-                        (message.uid?, message.size?, message.internal_date_ms?);
-                    // A server may also tell of other messages while it answers.
-                    uids.binary_search(&uid).ok()?;
-                    Some(Listed {
-                        uid,
-                        size,
-                        internal_date_ms,
-                        message_id: message_id_of(message.section.as_deref()),
-                        gm_msgid: message.gm_msgid,
-                    })
-                })
-                .collect()),
+        let mut answer = self
+            .ask(
+                COMMAND,
+                "list",
+                "the server refused to list the messages",
+                &command,
+            )
+            .await?;
+        let mut listed = Vec::with_capacity(uids.len());
+        for uid in uids {
+            let Some(message) = answer.take(*uid) else {
+                continue;
+            };
+            let (Some(size), Some(internal_date_ms)) = (message.size, message.internal_date_ms)
+            else {
+                return Err(MailError::Protocol(
+                    "the server left out a message's size or the day it arrived",
+                ));
+            };
+            listed.push(Listed {
+                uid: *uid,
+                size,
+                internal_date_ms,
+                message_id: message_id_of(message.header.as_deref()),
+                gm_msgid: message.gm_msgid,
+            });
         }
+        Ok(listed)
     }
 }
 

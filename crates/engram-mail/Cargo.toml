@@ -8,7 +8,11 @@ publish = false
 
 [dependencies]
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
-tokio = { version = "1", features = ["io-util", "sync", "time"] }
+# The IMAP library logs every command and every byte it reads at the trace
+# level: the login command with the password, and all mail. These features
+# compile that level out of the whole program this crate is built into.
+log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug"] }
+tokio = { version = "1", features = ["io-util", "macros", "sync", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "test-util", "time"] }
