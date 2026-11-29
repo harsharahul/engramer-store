@@ -74,6 +74,15 @@ commands.allow = [
     "intel_available",
     "intel_generate",
     "intel_cancel",
+    "mail_available",
+    "mail_secret_store",
+    "mail_secret_delete",
+    "mail_open",
+    "mail_list_new",
+    "mail_list_older",
+    "mail_fetch",
+    "mail_watch",
+    "mail_close",
 ]
 
 # The vault on this device: its own page and the bundled picker may start,

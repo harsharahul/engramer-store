@@ -19,7 +19,10 @@ import {
   saveProgress,
   skipKey,
   withCursor,
+  MAIL_TRIES_MAX,
+  skippedFull,
   withSkipped,
+  withoutSkipped,
   type Mailbox,
   type MailSection,
 } from "./mailbox";
@@ -136,6 +139,47 @@ describe("a mailbox, as the account's settings hold it", () => {
     expect(mailbox.skipped).toEqual([{ key: long.slice(0, 24), reason: "timeout", tries: 2 }]);
   });
 
+  it("a message can be given up on at once, and one that came through is forgotten", () => {
+    let mailbox = gmailPreset("sam@example.com", NOW);
+    // Too large to fetch: trying again would not help.
+    mailbox = withSkipped(mailbox, skipKey(7, 12), "too-large", 3);
+    expect(mailbox.skipped).toEqual([{ key: "7:12", reason: "too-large", tries: 3 }]);
+    // The floor never lowers what was counted.
+    mailbox = withSkipped(mailbox, skipKey(7, 12), "too-large", 2);
+    expect(mailbox.skipped[0]!.tries).toBe(4);
+    mailbox = withSkipped(mailbox, skipKey(7, 13), "timeout");
+    const without = withoutSkipped(mailbox, skipKey(7, 12));
+    expect(without.skipped).toEqual([{ key: "7:13", reason: "timeout", tries: 1 }]);
+    // A message that was never listed as failed changes nothing.
+    expect(withoutSkipped(without, skipKey(7, 99))).toBe(without);
+  });
+
+  it("never forgets a message that was given up on to make room for one that will be tried again", () => {
+    let mailbox = gmailPreset("sam@example.com", NOW);
+    // Forty given up on, then twenty with one failed try each.
+    for (let uid = 1; uid <= 40; uid++) {
+      mailbox = withSkipped(mailbox, skipKey(7, uid), "too-large", MAIL_TRIES_MAX);
+    }
+    for (let uid = 101; uid <= 120; uid++) {
+      mailbox = withSkipped(mailbox, skipKey(7, uid), "timeout");
+    }
+    expect(mailbox.skipped.length).toBe(MAIL_SKIPPED_MAX);
+    const givenUp = mailbox.skipped.filter((entry) => entry.tries >= MAIL_TRIES_MAX);
+    expect(givenUp.length).toBe(40);
+    // The ten oldest that were only waiting for another try made room.
+    expect(mailbox.skipped.some((entry) => entry.key === skipKey(7, 101))).toBe(false);
+    expect(mailbox.skipped.some((entry) => entry.key === skipKey(7, 120))).toBe(true);
+    expect(skippedFull(mailbox)).toBe(false);
+    // Fifty given up on: the list is full, and it takes no further one.
+    for (let uid = 41; uid <= 50; uid++) {
+      mailbox = withSkipped(mailbox, skipKey(7, uid), "too-large", MAIL_TRIES_MAX);
+    }
+    expect(skippedFull(mailbox)).toBe(true);
+    const full = withSkipped(mailbox, skipKey(7, 51), "too-large", MAIL_TRIES_MAX);
+    expect(full.skipped).toEqual(mailbox.skipped);
+    expect(full.skipped.every((entry) => entry.tries >= MAIL_TRIES_MAX)).toBe(true);
+  });
+
   it("stays small in the settings: under 4 KiB with fifty skipped messages and two folders", () => {
     let mailbox = imapPreset("a-long-address-for-a-person@mail.example.org", "imap.mail.example.org", 993, "a-long-address-for-a-person@mail.example.org", NOW);
     mailbox = withCursor(mailbox, "INBOX", { uidValidity: 4_000_000_000, newestUid: 4_000_000_000, oldestUid: 1, done: false });
@@ -237,6 +281,10 @@ describe("the device's copy of the mailbox", () => {
     const both = source.match(/clearDecisions\(account\);\s*clearMail\(account\);/g) ?? [];
     expect(decisions.length).toBeGreaterThan(0);
     expect(both.length).toBe(decisions.length);
+    // And wherever the record is dropped, the mailbox is ended on this
+    // device first: its session, its lease, its kept password.
+    const ended = source.match(/mailWiring\.end\(\)[\s\S]*?clearMail\(account\);/g) ?? [];
+    expect(ended.length).toBe(decisions.length);
   });
 
   it("a copy that cannot be read is no copy", () => {

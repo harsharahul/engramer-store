@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { fileBytes, mimeFromName, pickPhotos } from "./native";
 import { NativePickedFile } from "./nativefile";
@@ -317,5 +319,201 @@ describe("nativeExportFile", () => {
     });
     const { nativeExportFile } = await import("./native");
     await expect(nativeExportFile(file, "tok")).rejects.toThrow(/refused/);
+  });
+});
+
+/**
+ * Reading a mailbox is the Mac app's. The window loads the vault from a
+ * URL, so the shell refuses every command that its allow list does not
+ * name, and the page sees only a rejected call: mail would read as "not
+ * available" on a Mac that can read it. And what crosses from the shell
+ * carries no types, so every answer is checked before it is used.
+ */
+describe("mail bridge", () => {
+  const shim = (invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>) => {
+    (globalThis as { window?: unknown }).window = { __TAURI__: { core: { invoke } } };
+  };
+
+  afterEach(() => {
+    delete (globalThis as { window?: unknown }).window;
+  });
+
+  it("calls only commands that the shell allows and holds", () => {
+    const shell = join(__dirname, "..", "..", "desktop", "src-tauri");
+    const names = (text: string, pattern: RegExp) =>
+      [...new Set([...text.matchAll(pattern)].map((match) => match[1]!))].sort();
+    const called = names(
+      readFileSync(join(__dirname, "native.ts"), "utf8"),
+      /[iI]nvoke\("(mail_[a-z_]+)"/g,
+    );
+    const allowed = names(
+      readFileSync(join(shell, "permissions", "shell.toml"), "utf8"),
+      /"(mail_[a-z_]+)"/g,
+    );
+    const held = names(readFileSync(join(shell, "src", "lib.rs"), "utf8"), /mail::(mail_[a-z_]+)/g);
+    expect(called.length).toBe(9);
+    expect(allowed).toEqual(called);
+    expect(held).toEqual(called);
+  });
+
+  it("is unavailable outside the shell, and in a shell without the commands", async () => {
+    (globalThis as { window?: unknown }).window = {};
+    const { nativeMailAvailable, nativeMailOpen, NativeMailError } = await import("./native");
+    expect(await nativeMailAvailable()).toBe(false);
+    const outside = await nativeMailOpen("00112233445566aa", "imap.example.com", 993, "sam", "imap").catch(
+      (caught: unknown) => caught,
+    );
+    expect(outside).toBeInstanceOf(NativeMailError);
+    expect((outside as InstanceType<typeof NativeMailError>).code).toBe("unavailable");
+    // An older shell refuses the command in its own words.
+    shim(async () => {
+      throw "mail_open not allowed. Plugin not found";
+    });
+    expect(await nativeMailAvailable()).toBe(false);
+    const old = await nativeMailOpen("00112233445566aa", "imap.example.com", 993, "sam", "imap").catch(
+      (caught: unknown) => caught,
+    );
+    expect((old as InstanceType<typeof NativeMailError>).code).toBe("unavailable");
+  });
+
+  it("opens a mailbox and hands back the folder it reads", async () => {
+    const seen: Record<string, unknown>[] = [];
+    shim(async (cmd, args) => {
+      if (cmd === "mail_open") {
+        seen.push(args!);
+        return answer;
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+    const { nativeMailOpen, NativeMailError } = await import("./native");
+    let answer: unknown = { name: "INBOX", uidValidity: 7, uidNext: 4392, exists: 172 };
+    expect(await nativeMailOpen("00112233445566aa", "imap.example.com", 993, "sam", "imap")).toEqual({
+      name: "INBOX",
+      uidValidity: 7,
+      uidNext: 4392,
+      exists: 172,
+    });
+    // A folder that does not say where its next message will be is not used.
+    answer = { name: "INBOX", uidValidity: 7, exists: 172 };
+    const caught = await nativeMailOpen("00112233445566aa", "imap.example.com", 993, "sam", "imap").catch(
+      (error: unknown) => error,
+    );
+    expect(caught).toBeInstanceOf(NativeMailError);
+    expect((caught as InstanceType<typeof NativeMailError>).code).toBe("protocol");
+    expect(seen[0]).toEqual({
+      mailboxId: "00112233445566aa",
+      host: "imap.example.com",
+      port: 993,
+      user: "sam",
+      kind: "imap",
+    });
+  });
+
+  it("carries the shell's error with its code", async () => {
+    shim(async () => {
+      throw { code: "throttled", detail: "the mail server asks to come back later" };
+    });
+    const { nativeMailListNew, NativeMailError } = await import("./native");
+    const caught = await nativeMailListNew("00112233445566aa", 4, 50).catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(NativeMailError);
+    expect((caught as InstanceType<typeof NativeMailError>).code).toBe("throttled");
+    expect((caught as Error).message).toBe("the mail server asks to come back later");
+  });
+
+  it("checks a listing before it is used", async () => {
+    const good = { uid: 9, size: 2048, internalDateMs: 1784256265000, messageId: "<a@example.com>", gmMsgId: null };
+    let answer: unknown = [good, { ...good, uid: 10, messageId: null, gmMsgId: "1278455344230334865" }];
+    shim(async (cmd, args) => {
+      if (cmd === "mail_list_new" && args?.after === 8) return answer;
+      if (cmd === "mail_list_older" && args?.before === 8 && args?.sinceMs === 1000) return answer;
+      throw new Error(`unexpected ${cmd}`);
+    });
+    const { nativeMailListNew, nativeMailListOlder, NativeMailError } = await import("./native");
+    const listed = await nativeMailListNew("00112233445566aa", 8, 50);
+    expect(listed.map((message) => message.uid)).toEqual([9, 10]);
+    // Gmail's id is larger than a number holds exactly: it stays text.
+    expect(listed[1]!.gmMsgId).toBe("1278455344230334865");
+    expect((await nativeMailListOlder("00112233445566aa", 8, 1000, 50)).length).toBe(2);
+    for (const broken of [
+      "nothing",
+      [{ ...good, uid: "9" }],
+      [{ ...good, size: -1 }],
+      [{ ...good, internalDateMs: null }],
+      [{ ...good, gmMsgId: 1278455344230334865 }],
+    ]) {
+      answer = broken;
+      const caught = await nativeMailListNew("00112233445566aa", 8, 50).catch((error: unknown) => error);
+      expect(caught).toBeInstanceOf(NativeMailError);
+      expect((caught as InstanceType<typeof NativeMailError>).code).toBe("protocol");
+    }
+  });
+
+  it("hands back a fetched range as bytes, and never more than was asked for", async () => {
+    let answer: unknown = new Uint8Array([1, 2, 3]).buffer;
+    const seen: Record<string, unknown>[] = [];
+    shim(async (cmd, args) => {
+      if (cmd === "mail_fetch") {
+        seen.push(args!);
+        return answer;
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+    const { nativeMailFetch, NativeMailError } = await import("./native");
+    const bytes = await nativeMailFetch("00112233445566aa", 9, 0, 3);
+    expect(bytes).toBeInstanceOf(Uint8Array);
+    expect([...bytes]).toEqual([1, 2, 3]);
+    expect(seen[0]).toEqual({ mailboxId: "00112233445566aa", uid: 9, offset: 0, len: 3 });
+    answer = [1, 2, 3, 4];
+    const more = await nativeMailFetch("00112233445566aa", 9, 0, 3).catch((error: unknown) => error);
+    expect((more as InstanceType<typeof NativeMailError>).code).toBe("protocol");
+    answer = "1,2,3";
+    const text = await nativeMailFetch("00112233445566aa", 9, 0, 3).catch((error: unknown) => error);
+    expect((text as InstanceType<typeof NativeMailError>).code).toBe("protocol");
+  });
+
+  it("keeps the password with the server it was typed for", async () => {
+    const seen: [string, Record<string, unknown>][] = [];
+    shim(async (cmd, args) => {
+      seen.push([cmd, args!]);
+      return null;
+    });
+    const { nativeMailSecretStore, nativeMailSecretDelete, nativeMailWatch, nativeMailClose } =
+      await import("./native");
+    await nativeMailSecretStore("00112233445566aa", "imap.example.com", "an app password");
+    await nativeMailWatch("00112233445566aa");
+    await nativeMailClose("00112233445566aa");
+    await nativeMailSecretDelete("00112233445566aa");
+    expect(seen).toEqual([
+      ["mail_secret_store", { mailboxId: "00112233445566aa", host: "imap.example.com", secret: "an app password" }],
+      ["mail_watch", { mailboxId: "00112233445566aa" }],
+      ["mail_close", { mailboxId: "00112233445566aa" }],
+      ["mail_secret_delete", { mailboxId: "00112233445566aa" }],
+    ]);
+  });
+
+  it("tells of new mail and of the tick by the mailbox they are for", async () => {
+    const handlers = new Map<string, (event: { payload: unknown }) => void>();
+    (globalThis as { window?: unknown }).window = {
+      __TAURI__: {
+        event: {
+          listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
+            handlers.set(name, handler);
+            return () => handlers.delete(name);
+          },
+        },
+      },
+    };
+    const { onMailChanged, onMailTick } = await import("./native");
+    const told: string[] = [];
+    const offChanged = await onMailChanged((mailboxId) => told.push(`changed ${mailboxId}`));
+    await onMailTick((mailboxId) => told.push(`tick ${mailboxId}`));
+    handlers.get("mail:changed")!({ payload: { mailboxId: "00112233445566aa" } });
+    handlers.get("mail:tick")!({ payload: { mailboxId: "00112233445566aa" } });
+    // An event with no mailbox is not acted on.
+    handlers.get("mail:tick")!({ payload: {} });
+    handlers.get("mail:changed")!({ payload: null });
+    expect(told).toEqual(["changed 00112233445566aa", "tick 00112233445566aa"]);
+    offChanged();
+    expect(handlers.has("mail:changed")).toBe(false);
   });
 });

@@ -1,0 +1,242 @@
+/**
+ * The account's mailbox on this device, put together: the record in the
+ * account's settings, the shell's connection, the lease, the sessions and
+ * what starts them.
+ *
+ * The app hands in what only it has (the signed-in account, the library,
+ * the activity panel) and tells this part what happens: the library is
+ * ready, the mail server told of a message, a minute passed, the record
+ * changed, the person asks. This part decides what follows.
+ */
+
+import {
+  connectMailbox,
+  endMailbox,
+  mailScheduler,
+  runMailSession,
+  shellTransport,
+  type ActivityPort,
+  type MailNative,
+  type MailShell,
+  type MailState,
+  type SessionEnd,
+} from "./live";
+import type { MailIngest } from "./importer";
+import { connectMail, disconnectMail, leaseName, loadMail, mailboxOf, saveProgress, type Mailbox } from "./mailbox";
+
+/** How long a sign-out waits for the session in hand to end. */
+const END_WAIT_MS = 5_000;
+
+export interface WirePorts {
+  shell: MailShell & MailNative;
+  /** Whether this app can read a mailbox (the Mac app). */
+  available(): boolean;
+  /** The signed-in account, if there is one. */
+  account(): string | undefined;
+  /** Brings the library and the account's settings in step with the server; rejects when it cannot. */
+  inStep(): Promise<void>;
+  /** The path that stores a message into a folder of the library. */
+  ingest(folderPath: string[]): MailIngest;
+  /** Runs a piece of mail work after the one before it: an import and a session share the library's check for duplicates. */
+  serial<T>(run: () => Promise<T>): Promise<T>;
+  lease: {
+    acquire(name: string): Promise<{ held: boolean; until: number }>;
+    release(name: string): Promise<void>;
+  };
+  activity: ActivityPort;
+  /** Tells the app what the fetch is doing. */
+  tell(state: MailState): void;
+  now(): number;
+}
+
+export interface MailWiring {
+  /** The library is open and loaded: sessions may run. */
+  ready(): void;
+  /** The mail server told of a new message in this mailbox. */
+  changed(mailboxId: string): void;
+  /** A minute passed while this mailbox is watched. */
+  tick(mailboxId: string): void;
+  /** The network is back. */
+  online(): void;
+  /** The account's mailbox record changed, on this device or by the account's settings. */
+  recordChanged(): Promise<void>;
+  connect(draft: Mailbox, secret: string): ReturnType<typeof connectMailbox>;
+  /** The password for the connected mailbox, typed on a device that does not keep it. */
+  retype(secret: string): ReturnType<typeof connectMailbox>;
+  /** Disconnects the mailbox. The mail already kept stays. */
+  disconnect(): Promise<void>;
+  /** "Fetch mail now". */
+  fetchNow(): void;
+  /** Stop: the session in hand ends after its messages in hand. */
+  stop(): void;
+  /**
+   * A sign-out, or a switch of account or of server: the mailbox ends on
+   * this device. Called while the account can still reach the server.
+   */
+  end(): Promise<void>;
+  /** Resolves when no session runs. */
+  settled(): Promise<void>;
+}
+
+export function wireMail(ports: WirePorts): MailWiring {
+  const { shell } = ports;
+  const held = (): Mailbox | undefined => {
+    const account = ports.account();
+    return account ? mailboxOf(loadMail(account)) : undefined;
+  };
+  /**
+   * The mailbox this device acts for: what a sign-out, or a disconnect on
+   * another device, ends here. Learned when the library is ready, when a
+   * session starts and when the record changes.
+   */
+  let known: string | undefined;
+
+  const transport = shellTransport({ shell, mailbox: held, now: ports.now });
+  /** What hears the minute tick: the session that runs, to keep its lease. */
+  const ticking = new Set<() => void>();
+
+  const session = async (signal: AbortSignal): Promise<SessionEnd> => {
+    const account = ports.account();
+    const mine = held();
+    if (!account || !mine) {
+      return { state: { kind: "off" }, more: false };
+    }
+    known ??= mine.id;
+    if (!ports.available()) {
+      return { state: { kind: "refused", reason: "unavailable" }, more: false };
+    }
+    const name = leaseName(mine);
+    return runMailSession({
+      transport,
+      library: async (mailbox) => {
+        await ports.inStep();
+        return ports.ingest(["Mail", mailbox.address]);
+      },
+      settings: {
+        mailbox: held,
+        save: (change) => saveProgress(account, mine.id, change, ports.now()),
+      },
+      lease: { acquire: () => ports.lease.acquire(name), release: () => ports.lease.release(name) },
+      activity: ports.activity,
+      now: ports.now,
+      signal,
+      onTick(run) {
+        ticking.add(run);
+        return () => void ticking.delete(run);
+      },
+    });
+  };
+
+  const scheduler = mailScheduler({
+    session: (signal) => ports.serial(() => session(signal)),
+    tell: (state) => ports.tell(state),
+    now: ports.now,
+  });
+
+  /** Ends a mailbox on this device. */
+  const endHere = (id: string): Promise<void> =>
+    endMailbox(
+      { native: shell, stop: () => scheduler.stop(), release: () => ports.lease.release(leaseName({ id })) },
+      id,
+    );
+
+  const recordChanged = async (): Promise<void> => {
+    const now = held()?.id;
+    if (now === known) {
+      // The fetch's own progress, or a word that changes nothing here.
+      return;
+    }
+    const before = known;
+    known = now;
+    if (before) {
+      // Disconnected, here or on another device, or another mailbox took its place.
+      if (ports.available()) {
+        await endHere(before);
+      } else {
+        scheduler.stop();
+      }
+    }
+    if (now) {
+      scheduler.trigger("open");
+    } else {
+      ports.tell({ kind: "off" });
+    }
+  };
+
+  const keepSecret = async (mailbox: Mailbox, secret: string, keep: (mailbox: Mailbox) => void) => {
+    const said = await connectMailbox({ native: shell, keep, now: ports.now }, mailbox, secret);
+    if (said.ok) {
+      await recordChanged();
+      scheduler.trigger("manual");
+    }
+    return said;
+  };
+
+  return {
+    ready() {
+      known ??= held()?.id;
+      scheduler.trigger("unlock");
+    },
+    changed(mailboxId) {
+      if (mailboxId === held()?.id) {
+        scheduler.trigger("changed");
+      }
+    },
+    tick(mailboxId) {
+      if (mailboxId === held()?.id) {
+        ticking.forEach((run) => run());
+        scheduler.tick();
+      }
+    },
+    online: () => scheduler.trigger("online"),
+    recordChanged,
+    async connect(draft, secret) {
+      const account = ports.account();
+      if (!account || !ports.available()) {
+        return { ok: false, state: { kind: "refused", reason: "unavailable" } };
+      }
+      return keepSecret(draft, secret, (mailbox) => connectMail(account, mailbox, ports.now()));
+    },
+    async retype(secret) {
+      const mine = held();
+      if (!mine || !ports.available()) {
+        return { ok: false, state: { kind: "refused", reason: "unavailable" } };
+      }
+      // The record stays as it is; a login under another name is kept with it.
+      const account = ports.account();
+      return keepSecret(mine, secret, (mailbox) => {
+        if (account && mailbox.user !== mine.user) {
+          saveProgress(account, mine.id, (kept) => ({ ...kept, user: mailbox.user }), ports.now());
+        }
+      });
+    },
+    async disconnect() {
+      const account = ports.account();
+      if (!account || !held()) {
+        return;
+      }
+      disconnectMail(account, ports.now());
+      await recordChanged();
+    },
+    fetchNow: () => scheduler.trigger("manual"),
+    stop: () => scheduler.stop(),
+    async end() {
+      const id = known ?? held()?.id;
+      known = undefined;
+      if (!id) {
+        scheduler.stop();
+        return;
+      }
+      ports.tell({ kind: "off" });
+      if (ports.available()) {
+        await endHere(id);
+      } else {
+        scheduler.stop();
+      }
+      // The session in hand ends by itself now: it hands nothing more in.
+      // It is waited for, but not for long: a sign-out does not hang on it.
+      await Promise.race([scheduler.settled(), new Promise<void>((resolve) => setTimeout(resolve, END_WAIT_MS))]);
+    },
+    settled: () => scheduler.settled(),
+  };
+}

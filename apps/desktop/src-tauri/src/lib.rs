@@ -13,6 +13,7 @@ mod handoff;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod keychain;
 mod local;
+mod mail;
 mod media;
 mod network;
 mod offline;
@@ -168,6 +169,7 @@ pub fn run() {
         .manage(media::MediaState::default())
         .manage(intel::IntelState::default())
         .manage(local::LocalMode::default())
+        .manage(mail::MailState::default())
         .register_asynchronous_uri_scheme_protocol("stream", media::handle)
         .register_asynchronous_uri_scheme_protocol("picked", pickedstream::handle)
         .invoke_handler(tauri::generate_handler![
@@ -229,6 +231,15 @@ pub fn run() {
             intel::intel_available,
             intel::intel_generate,
             intel::intel_cancel,
+            mail::mail_available,
+            mail::mail_secret_store,
+            mail::mail_secret_delete,
+            mail::mail_open,
+            mail::mail_list_new,
+            mail::mail_list_older,
+            mail::mail_fetch,
+            mail::mail_watch,
+            mail::mail_close,
         ])
         .setup(|app| {
             watched::rebuild_watchers(app.handle());

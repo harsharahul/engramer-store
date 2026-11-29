@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use engram_mail::{wait_for_mail, Login, MailError, Session, Waited};
+use engram_mail::{wait_for_mail, Login, MailError, Session, Waited, WAIT_REFUSED};
 use support::{expect, login_steps, serve, Step};
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -15,7 +15,7 @@ const LOGIN: Login<'static> = Login {
 };
 
 const EXAMINED: &str =
-    "* 172 EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n{tag} OK [READ-ONLY] EXAMINE completed\r\n";
+    "* 172 EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n* OK [UIDNEXT 4392] Predicted next UID\r\n{tag} OK [READ-ONLY] EXAMINE completed\r\n";
 
 fn done() -> Step {
     Step::ExpectRaw {
@@ -132,7 +132,11 @@ async fn a_server_without_idle_says_so_and_the_session_goes_on() {
     let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
     assert_eq!(
         wait_for_mail(&mut session, &Notify::new()).await,
-        Err(MailError::Protocol("the server does not announce new mail"))
+        Err(WAIT_REFUSED)
+    );
+    assert_eq!(
+        WAIT_REFUSED,
+        MailError::Protocol("the server does not announce new mail")
     );
     // The caller falls back to its periodic check on the same session.
     session

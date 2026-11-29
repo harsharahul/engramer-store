@@ -107,7 +107,7 @@ async fn a_warning_while_a_folder_opens_does_not_read_as_an_absent_folder() {
     let mut steps = login_steps();
     steps.push(expect(
         "EXAMINE",
-        "* NO [ALERT] Mailbox is at 95% of quota\r\n* 172 EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n{tag} OK [READ-ONLY] EXAMINE completed\r\n",
+        "* NO [ALERT] Mailbox is at 95% of quota\r\n* 172 EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n* OK [UIDNEXT 4392] Predicted next UID\r\n{tag} OK [READ-ONLY] EXAMINE completed\r\n",
     ));
     let server = serve(steps);
     let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
@@ -116,8 +116,29 @@ async fn a_warning_while_a_folder_opens_does_not_read_as_an_absent_folder() {
         Ok(Folder {
             name: "INBOX".to_string(),
             uid_validity: 7,
+            uid_next: 4392,
             exists: 172
         })
+    );
+}
+
+#[tokio::test]
+async fn a_folder_states_where_its_next_message_will_be() {
+    // A fetch of a folder nothing is known of starts there: what arrives
+    // later lies at or above it, and the folder's history below it.
+    let mut steps = login_steps();
+    steps.push(expect("EXAMINE", EXAMINED));
+    steps.push(expect(
+        "EXAMINE",
+        "* 0 EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n{tag} OK [READ-ONLY] EXAMINE completed\r\n",
+    ));
+    let server = serve(steps);
+    let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
+    let folder = session.examine("INBOX").await.expect("opens the folder");
+    assert_eq!(folder.uid_next, 4392);
+    assert_eq!(
+        session.examine("INBOX").await,
+        Err(MailError::Protocol("the folder states no UIDNEXT"))
     );
 }
 

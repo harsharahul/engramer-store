@@ -16,7 +16,8 @@ export type ActivityKind =
   | "uploading"
   | "downloading"
   | "connecting"
-  | "importing";
+  | "importing"
+  | "fetching-mail";
 
 export interface ActivityJob {
   kind: ActivityKind;

@@ -30,5 +30,5 @@ mod session;
 
 pub use error::MailError;
 pub use fetch::{Listed, RANGE_MAX};
-pub use idle::{wait_for_mail, Waited};
+pub use idle::{wait_for_mail, Waited, WAIT_REFUSED};
 pub use session::{Folder, Login, Session};

@@ -981,3 +981,251 @@ export async function nativeMediaClear(): Promise<void> {
   }
   await invoke("media_clear").catch(() => {});
 }
+
+// ----- reading a mailbox (the Mac app) -----
+//
+// The shell connects to the mail server, logs in with the password it keeps
+// in the Keychain, and hands back listings and bytes. It can only read a
+// mailbox. What it hands back is checked here before anything uses it: the
+// shell boundary carries no types.
+
+/** Why the shell could not do a mail step. `closed` and `timeout` say the
+ * connection is over and the mailbox must be opened again. */
+export type MailErrorCode =
+  | "unreachable"
+  | "tls"
+  | "login"
+  | "app-password"
+  | "throttled"
+  | "no-folder"
+  | "no-message"
+  | "timeout"
+  | "protocol"
+  | "closed"
+  | "unavailable"
+  | "no-secret";
+
+const MAIL_ERROR_CODES: readonly MailErrorCode[] = [
+  "unreachable",
+  "tls",
+  "login",
+  "app-password",
+  "throttled",
+  "no-folder",
+  "no-message",
+  "timeout",
+  "protocol",
+  "closed",
+  "unavailable",
+  "no-secret",
+];
+
+export class NativeMailError extends Error {
+  constructor(
+    readonly code: MailErrorCode,
+    detail: string,
+  ) {
+    super(detail);
+    this.name = "NativeMailError";
+  }
+}
+
+export type MailKind = "gmail" | "icloud" | "imap";
+
+/** The folder a mailbox is read from. UIDs mean something only under its
+ * `uidValidity`. */
+export interface MailFolder {
+  name: string;
+  uidValidity: number;
+  /** The UID the folder's next message will get, or a higher one: what
+   * arrives from now on lies at or above it, all it holds now below it. */
+  uidNext: number;
+  exists: number;
+}
+
+/** A message as a listing states it, before any of its bytes are fetched. */
+export interface MailListed {
+  uid: number;
+  size: number;
+  internalDateMs: number;
+  /** The Message-ID header's value as the server sent it, a fold included. */
+  messageId: string | null;
+  /** Gmail's own id for the message, as text: a number cannot hold it. */
+  gmMsgId: string | null;
+}
+
+const NO_MAIL = "this app cannot read mail";
+
+/** A rejection from the shell as a mail error. A shell without the mail
+ * commands refuses in its own words, which reads as "unavailable". */
+function mailError(caught: unknown): NativeMailError {
+  if (caught instanceof NativeMailError) {
+    return caught;
+  }
+  const said = (typeof caught === "object" && caught !== null ? caught : {}) as {
+    code?: unknown;
+    detail?: unknown;
+  };
+  const code = MAIL_ERROR_CODES.find((known) => known === said.code);
+  if (!code) {
+    return new NativeMailError("unavailable", NO_MAIL);
+  }
+  return new NativeMailError(code, typeof said.detail === "string" ? said.detail : code);
+}
+
+async function mailInvoke(command: string, args: Record<string, unknown>): Promise<unknown> {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    throw new NativeMailError("unavailable", NO_MAIL);
+  }
+  try {
+    return await invoke(command, args);
+  } catch (caught) {
+    throw mailError(caught);
+  }
+}
+
+function count(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function textOrNull(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function listedOf(value: unknown): MailListed[] {
+  const unusable = new NativeMailError("protocol", "the shell's listing could not be used");
+  if (!Array.isArray(value)) {
+    throw unusable;
+  }
+  return value.map((entry: unknown) => {
+    const message = (typeof entry === "object" && entry !== null ? entry : {}) as Record<string, unknown>;
+    const { uid, size, internalDateMs, messageId, gmMsgId } = message;
+    if (
+      !count(uid) ||
+      !count(size) ||
+      typeof internalDateMs !== "number" ||
+      !Number.isSafeInteger(internalDateMs) ||
+      !textOrNull(messageId) ||
+      !textOrNull(gmMsgId)
+    ) {
+      throw unusable;
+    }
+    return { uid, size, internalDateMs, messageId, gmMsgId };
+  });
+}
+
+/** True when this shell can read a mailbox. */
+export async function nativeMailAvailable(): Promise<boolean> {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    return false;
+  }
+  try {
+    return (await invoke("mail_available")) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Keeps a mailbox's password in the Keychain of this device, with the
+ * server it was typed for: the shell sends it to no other. */
+export async function nativeMailSecretStore(
+  mailboxId: string,
+  host: string,
+  secret: string,
+): Promise<void> {
+  await mailInvoke("mail_secret_store", { mailboxId, host, secret });
+}
+
+export async function nativeMailSecretDelete(mailboxId: string): Promise<void> {
+  await mailInvoke("mail_secret_delete", { mailboxId });
+}
+
+/** Connects, logs in and opens the folder the mailbox is read from. Opening
+ * again replaces the connection, and ends a watch that was on it. */
+export async function nativeMailOpen(
+  mailboxId: string,
+  host: string,
+  port: number,
+  user: string,
+  kind: MailKind,
+): Promise<MailFolder> {
+  const answer = await mailInvoke("mail_open", { mailboxId, host, port, user, kind });
+  const folder = (typeof answer === "object" && answer !== null ? answer : {}) as Record<string, unknown>;
+  const { name, uidValidity, uidNext, exists } = folder;
+  if (typeof name !== "string" || !count(uidValidity) || !count(uidNext) || uidNext < 1 || !count(exists)) {
+    throw new NativeMailError("protocol", "the shell's folder could not be used");
+  }
+  return { name, uidValidity, uidNext, exists };
+}
+
+/** Messages with a UID above `after`, oldest first; at most `limit`. */
+export async function nativeMailListNew(
+  mailboxId: string,
+  after: number,
+  limit: number,
+): Promise<MailListed[]> {
+  return listedOf(await mailInvoke("mail_list_new", { mailboxId, after, limit }));
+}
+
+/** Messages with a UID below `before` that arrived at or after `sinceMs`,
+ * newest first; at most `limit`. Empty when none is left in the window. */
+export async function nativeMailListOlder(
+  mailboxId: string,
+  before: number,
+  sinceMs: number,
+  limit: number,
+): Promise<MailListed[]> {
+  return listedOf(await mailInvoke("mail_list_older", { mailboxId, before, sinceMs, limit }));
+}
+
+/** At most `len` bytes of a message from `offset`; fewer at its end, none
+ * past it. Nothing is marked read. */
+export async function nativeMailFetch(
+  mailboxId: string,
+  uid: number,
+  offset: number,
+  len: number,
+): Promise<Uint8Array> {
+  const answer = await mailInvoke("mail_fetch", { mailboxId, uid, offset, len });
+  let bytes: Uint8Array;
+  try {
+    bytes = fileBytes(answer);
+  } catch {
+    throw new NativeMailError("protocol", "the shell's bytes could not be used");
+  }
+  if (bytes.byteLength > len) {
+    throw new NativeMailError("protocol", "the shell sent more than was asked for");
+  }
+  return bytes;
+}
+
+/** Starts the wait for new mail and the minute tick for an open mailbox. */
+export async function nativeMailWatch(mailboxId: string): Promise<void> {
+  await mailInvoke("mail_watch", { mailboxId });
+}
+
+/** Ends the connection, the wait and the tick. */
+export async function nativeMailClose(mailboxId: string): Promise<void> {
+  await mailInvoke("mail_close", { mailboxId });
+}
+
+function onMailEvent(event: string, handler: (mailboxId: string) => void): Promise<() => void> {
+  return nativeListen<{ mailboxId?: unknown } | null>(event, (payload) => {
+    if (typeof payload?.mailboxId === "string") {
+      handler(payload.mailboxId);
+    }
+  });
+}
+
+/** The mail server told of a new message. */
+export function onMailChanged(handler: (mailboxId: string) => void): Promise<() => void> {
+  return onMailEvent("mail:changed", handler);
+}
+
+/** A minute passed while a mailbox is watched. A hidden window's own
+ * timers are slowed down, so the shell keeps the time. */
+export function onMailTick(handler: (mailboxId: string) => void): Promise<() => void> {
+  return onMailEvent("mail:tick", handler);
+}
