@@ -44,7 +44,7 @@ import { clearMail, MAIL_EVENT, mailEvents, type Mailbox } from "./mail/mailbox"
 import { acquireLease, leaseDevice, releaseLease } from "./mail/lease";
 import type { MailState } from "./mail/live";
 import { wireMail } from "./mail/wire";
-import { pullSettings } from "./settingsync";
+import { forgetSettings, pullSettings } from "./settingsync";
 import { deletionProof } from "./accountdeletion";
 import { boundedRun, folderPlan, pathKey, type TreeFile } from "./uploader";
 import {
@@ -2011,6 +2011,7 @@ export const useStore = create<StoreState>((set, get) => {
         mailReadyFor = undefined;
         clearDecisions(account);
         clearMail(account);
+        forgetSettings(account);
         await nativeOfflineClear().catch(() => {});
         // The shell removes the vault, the keys and the extension records,
         // and returns to its first page.
@@ -2065,8 +2066,11 @@ export const useStore = create<StoreState>((set, get) => {
       // comes back with the next sign-in. So does the mailbox record,
       // which names an address.
       if (account) {
+        // The next sign-in reads the account's settings again in full, so
+        // the copies dropped here come back before anything is sent up.
         clearDecisions(account);
         clearMail(account);
+        forgetSettings(account);
       }
       set({
         session: null,

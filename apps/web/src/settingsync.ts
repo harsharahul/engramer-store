@@ -95,6 +95,23 @@ function readMark(account: string): number {
   }
 }
 
+/**
+ * Forgets how far this device has read the account's settings. Called
+ * wherever the device's copies of them (the decisions, the mailbox) are
+ * dropped, at a sign-out and when the vault is removed: the next pull then
+ * reads the account's settings again in full. Without this, the pull after
+ * the next sign-in skipped a blob the device had read before, the device
+ * stayed without its copies, and its next push wrote the account's
+ * settings without them.
+ */
+export function forgetSettings(account: string): void {
+  try {
+    localStorage.removeItem(markKey(account));
+  } catch {
+    // Best-effort, as the mark itself is.
+  }
+}
+
 function writeMark(account: string, updatedAt: number): void {
   try {
     localStorage.setItem(markKey(account), String(updatedAt));
