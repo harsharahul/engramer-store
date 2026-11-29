@@ -28,7 +28,8 @@ use crate::store::{Store, DB_FILE};
 use crate::token::Tokens;
 use crate::web::WebDist;
 use crate::{
-    accounts, connect, content, events, headers, leases, packs, sessions, settings, storage, web,
+    accounts, connect, content, events, headers, leases, packs, secrets, sessions, settings,
+    storage, web,
 };
 
 /// Server defaults; the binary and the shell set them.
@@ -204,6 +205,13 @@ pub fn router(state: Arc<AppState>, host: String) -> Router {
         .route("/api/sync", get(settings::sync))
         .route("/api/leases/{name}/acquire", post(leases::post_acquire))
         .route("/api/leases/{name}/release", post(leases::post_release))
+        .route("/api/secrets", get(secrets::list))
+        .route(
+            "/api/secrets/{name}",
+            get(secrets::get_one)
+                .put(secrets::put_one)
+                .delete(secrets::delete_one),
+        )
         .route("/api/events", get(events::stream))
         .route("/api/local/packs", get(packs::list))
         .route(
