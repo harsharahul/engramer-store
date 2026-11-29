@@ -111,7 +111,9 @@ import {
   loadActivityLog,
   saveActivityLog,
   clearActivityLog,
+  withCounted,
   withEntry,
+  type ActivityCounts,
   type ActivityEntry,
   type ActivityJob,
   type ActivityKind,
@@ -425,6 +427,8 @@ interface StoreState {
   updateActivity: (patch: Partial<ActivityJob>) => void;
   /** Ends the job and records what it did; empty outcomes are entries too. */
   finishActivity: (kind: ActivityKind, title: string, detail?: string) => void;
+  /** Ends the job with a counted line, which adds into the day's unread line of its kind. */
+  finishCountedActivity: (kind: ActivityKind, counts: ActivityCounts, title: (counts: ActivityCounts) => string) => void;
   dismissActivity: (id: string) => void;
   clearActivity: () => void;
   markActivityRead: () => void;
@@ -1741,18 +1745,22 @@ export const useStore = create<StoreState>((set, get) => {
         });
         set({ mailLive: { kind: "fetching", done: 0, total } });
       },
-      update: (done, title) => {
+      update: (done, total, title) => {
         const job = get().activity.job;
         if (job?.kind === "fetching-mail") {
-          get().updateActivity({ done, ...(title ? { current: title } : {}) });
-          set({ mailLive: { kind: "fetching", done, total: job.total } });
+          get().updateActivity({ done, total, ...(title ? { current: title } : {}) });
+          set({ mailLive: { kind: "fetching", done, total } });
         }
       },
-      finish: (counts) => {
+      // The run's end: one counted line, which adds into the day's unread mail line.
+      finish: ({ kept, gaveUp }) => {
         releaseTransferLock();
-        const line = fetchedLine(counts.kept, counts.gaveUp);
-        if (line) {
-          get().finishActivity("fetching-mail", line);
+        if (kept + gaveUp > 0) {
+          get().finishCountedActivity(
+            "fetching-mail",
+            { done: kept, failed: gaveUp },
+            (counts) => fetchedLine(counts.done, counts.failed) ?? "",
+          );
         } else if (get().activity.job?.kind === "fetching-mail") {
           // Nothing worth a line: the job ends and leaves no entry.
           set({ activity: { ...get().activity, job: null } });
@@ -1869,6 +1877,23 @@ export const useStore = create<StoreState>((set, get) => {
         unread: true,
       };
       const log = withEntry(get().activity.log, entry);
+      set({ activity: { job: null, log } });
+      const account = get().session?.email;
+      if (account) {
+        saveActivityLog(account, log);
+      }
+    },
+    finishCountedActivity: (kind, counts, title) => {
+      const at = Date.now();
+      const entry = {
+        id: `${at.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        at,
+        kind,
+        title: title(counts),
+        counts,
+        unread: true,
+      };
+      const log = withCounted(get().activity.log, entry, title);
       set({ activity: { job: null, log } });
       const account = get().session?.email;
       if (account) {

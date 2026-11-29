@@ -18,14 +18,15 @@
 import {
   connectMailbox,
   endMailbox,
+  fetchRun,
   mailScheduler,
   runMailSession,
   shellTransport,
-  type ActivityPort,
   type MailNative,
   type MailShell,
   type MailState,
   type PasswordTrouble,
+  type RunPort,
   type SessionEnd,
 } from "./live";
 import type { MailIngest } from "./importer";
@@ -75,7 +76,8 @@ export interface WirePorts {
     acquire(name: string): Promise<{ held: boolean; until: number }>;
     release(name: string): Promise<void>;
   };
-  activity: ActivityPort;
+  /** The bell's job for a run of fetches: one job, one line, however many fetches follow each other. */
+  activity: RunPort;
   /** Tells the app what the fetch is doing. */
   tell(state: MailState): void;
   now(): number;
@@ -223,6 +225,9 @@ export function wireMail(ports: WirePorts): MailWiring {
   /** When the shell last sent a tick; the page's clock stands in when it has not for a while. */
   let lastShellTick = Number.NEGATIVE_INFINITY;
 
+  /** One bell job for the fetches that follow each other; the scheduler says when a run ends. */
+  const run = fetchRun(ports.activity);
+
   const session = async (signal: AbortSignal): Promise<SessionEnd> => {
     const account = ports.account();
     const mine = held();
@@ -245,7 +250,7 @@ export function wireMail(ports: WirePorts): MailWiring {
         save: (change) => saveProgress(account, mine.id, change, ports.now()),
       },
       lease: { acquire: () => ports.lease.acquire(name), release: () => ports.lease.release(name) },
-      activity: ports.activity,
+      activity: run.session,
       now: ports.now,
       signal,
       onTick(run) {
@@ -258,6 +263,7 @@ export function wireMail(ports: WirePorts): MailWiring {
   const scheduler = mailScheduler({
     session: (signal) => ports.serial(() => session(signal)),
     tell: (state) => ports.tell(state),
+    ended: () => run.ended(),
     now: ports.now,
   });
 
@@ -445,11 +451,11 @@ export function wireMail(ports: WirePorts): MailWiring {
         scheduler.stop();
         return;
       }
+      // Stopped first, so that a run that ends here says "off" last, not "stopped".
+      scheduler.stop();
       ports.tell({ kind: "off" });
       if (ports.available()) {
         await endHere(id);
-      } else {
-        scheduler.stop();
       }
       // The session in hand ends by itself now: it hands nothing more in.
       // It is waited for, but not for long: a sign-out does not hang on it.

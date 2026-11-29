@@ -14,6 +14,7 @@ import {
 } from "../mail/mailbox";
 import {
   asksForPassword,
+  canStop,
   connectSentence,
   NOT_CHECKED,
   skippedSentence,
@@ -248,7 +249,7 @@ function Connected(props: { mailbox: Mailbox; state: MailState; canFetch: boolea
         </div>
         {canFetch && (
           <div className="profile-head-actions">
-            {state.kind === "fetching" ? (
+            {canStop(state) ? (
               <Button variant="secondary" onClick={() => store.stopMailFetch()}>
                 Stop
               </Button>

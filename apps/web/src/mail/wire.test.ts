@@ -15,6 +15,7 @@ import {
 } from "./mailbox";
 import { cachedStamp, noteCached } from "./secret";
 import { wireMail } from "./wire";
+import { SESSION_MAX } from "./worklist";
 
 const NOW = 1_784_256_265_000;
 const ACCOUNT = "owner@example.com";
@@ -189,8 +190,8 @@ function rig() {
     },
     activity: {
       begin: (total) => void texts.push(`begin ${total}`),
-      update: (done, title) => void texts.push(`update ${done} ${title ?? ""}`),
-      finish: (line) => void texts.push(`finish ${line ?? ""}`),
+      update: (done, total, title) => void texts.push(`update ${done}/${total} ${title ?? ""}`),
+      finish: (counts) => void texts.push(`finish ${counts.kept} ${counts.gaveUp}`),
       locked: () => state.locked,
       online: () => true,
     },
@@ -802,6 +803,47 @@ describe("wireMail", () => {
     await t.wiring.settled();
     expect(t.shell.kept.has(mailbox.id)).toBe(false);
     expect(t.shell.calls.filter((call) => call.startsWith("secretStore"))).toEqual([]);
+  });
+
+  it("a burst of new mail during a fetch is one job and one line", async () => {
+    const t = rig();
+    t.deliver(2);
+    const mailbox = draft();
+    // While the first fetch runs, three more arrive and the server says so.
+    const fetch = t.shell.fetch;
+    let first = true;
+    t.shell.fetch = async (id, uid, offset) => {
+      if (first) {
+        first = false;
+        t.deliver(3);
+        t.wiring.changed(mailbox.id);
+      }
+      return fetch(id, uid, offset);
+    };
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    expect(t.library.keys.size).toBe(5);
+    expect(t.texts.filter((text) => text.startsWith("begin"))).toEqual(["begin 2"]);
+    expect(t.texts.filter((text) => text.startsWith("finish"))).toEqual(["finish 5 0"]);
+    expect(t.texts.filter((text) => text.startsWith("update")).at(-1)).toBe("update 5/5 ");
+    // Between the two fetches the app was not told "up to date".
+    expect(t.state.told.filter((told) => told.kind === "idle")).toHaveLength(1);
+  });
+
+  it("a sign-out between two parts of a run ends it as off, and the bell says what was fetched", async () => {
+    const t = rig();
+    t.deliver(SESSION_MAX + 1);
+    const mailbox = draft();
+    t.shell.kept.set(mailbox.id, SECRET);
+    connectMail(ACCOUNT, mailbox, NOW);
+    await t.wiring.recordChanged();
+    await t.wiring.settled();
+    // The run goes on within a minute: the job stays, no line yet.
+    expect(t.state.told.at(-1)).toMatchObject({ kind: "idle", more: true });
+    expect(t.texts.filter((text) => text.startsWith("finish"))).toEqual([]);
+    await signOut(t);
+    expect(t.state.told.at(-1)).toEqual({ kind: "off" });
+    expect(t.texts.filter((text) => text.startsWith("finish"))).toEqual([`finish ${SESSION_MAX} 0`]);
   });
 
   it("the sweep deletes what has ended and nothing else", async () => {
