@@ -1223,7 +1223,6 @@ name = "engram-mail"
 version = "0.1.0"
 dependencies = [
  "async-imap",
- "futures-util",
  "tokio",
 ]
 

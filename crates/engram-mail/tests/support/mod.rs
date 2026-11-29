@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 
+/// What a serving step answers a command with: the command's text in, the answer's bytes out.
+pub type Answerer = Box<dyn Fn(&str) -> Vec<u8> + Send>;
+
 pub enum Step {
     /// Bytes the server sends unprompted: the greeting, a line while the client idles.
     Say(Vec<u8>),
@@ -27,6 +30,17 @@ pub enum Step {
     Stall,
     /// Closes the stream.
     Cut,
+    /// Answers every further tagged command with what the function makes of
+    /// it (the command's text without its tag; `{tag}` in the answer is the
+    /// command's tag), until the client goes.
+    Serve(Answerer),
+    /// Reads the next tagged command, sends only the first `keep` bytes of
+    /// the answer, and closes the stream.
+    CutAfter {
+        command: &'static str,
+        reply: Vec<u8>,
+        keep: usize,
+    },
 }
 
 /// The greeting every script starts with.
@@ -45,6 +59,35 @@ pub fn expect(command: &'static str, reply: &str) -> Step {
 /// A tagged command and its answer as bytes (an answer that carries a literal).
 pub fn expect_bytes(command: &'static str, reply: Vec<u8>) -> Step {
     Step::Expect { command, reply }
+}
+
+/// One line of a FETCH answer that lists a message: its UID, size, the day
+/// it arrived, and its Message-ID header as a literal (none when `id` is
+/// None). `extra` goes in as it is (Gmail's own id).
+pub fn listed(seq: u32, uid: u32, size: u32, date: &str, id: Option<&str>, extra: &str) -> String {
+    let header = match id {
+        Some(id) => format!("Message-ID: {id}\r\n\r\n"),
+        None => "\r\n".to_string(),
+    };
+    format!(
+        "* {seq} FETCH (UID {uid} RFC822.SIZE {size} INTERNALDATE \"{date}\"{extra} BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n{header})\r\n",
+        header.len()
+    )
+}
+
+/// The steps of a successful login to Gmail, which states its own message ids.
+pub fn gmail_login_steps() -> Vec<Step> {
+    vec![
+        greeting(),
+        expect(
+            "LOGIN",
+            "{tag} OK sam@example.com authenticated (Success)\r\n",
+        ),
+        expect(
+            "CAPABILITY",
+            "* CAPABILITY IMAP4rev1 IDLE X-GM-EXT-1 SPECIAL-USE\r\n{tag} OK Success\r\n",
+        ),
+    ]
 }
 
 /// The three steps of a successful login to a server with no extensions.
@@ -174,6 +217,35 @@ pub fn serve(steps: Vec<Step>) -> Server {
                     std::future::pending::<()>().await;
                 }
                 Step::Cut => {
+                    drop(server);
+                    return Ok(());
+                }
+                Step::Serve(answer) => {
+                    while let Some(line) = read_line(&mut server).await {
+                        let (tag, rest) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+                        seen.push(rest.to_string());
+                        let reply = with_tag(&answer(rest), tag);
+                        if server.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                    return Ok(());
+                }
+                Step::CutAfter {
+                    command,
+                    reply,
+                    keep,
+                } => {
+                    let line = read_line(&mut server)
+                        .await
+                        .ok_or(format!("step {index}: the client hung up before {command}"))?;
+                    let (tag, rest) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+                    seen.push(rest.to_string());
+                    if !rest.starts_with(command) {
+                        return Err(format!("step {index}: expected {command}, got {rest}"));
+                    }
+                    let reply = with_tag(&reply, tag);
+                    let _ = server.write_all(&reply[..keep.min(reply.len())]).await;
                     drop(server);
                     return Ok(());
                 }

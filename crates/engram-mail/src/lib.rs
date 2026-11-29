@@ -10,8 +10,11 @@
 //! flag, appends, expunges, copies, moves or deletes, and it opens folders
 //! with EXAMINE, never SELECT. A test reads the sources to keep it so.
 
+mod answer;
 mod error;
+mod fetch;
 mod session;
 
 pub use error::MailError;
+pub use fetch::{Listed, RANGE_MAX};
 pub use session::{Folder, Login, Session};

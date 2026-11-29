@@ -4,11 +4,10 @@ use std::fmt;
 use std::time::Duration;
 
 use async_imap::error::Error as ImapError;
-use async_imap::types::NameAttribute;
-use futures_util::TryStreamExt as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
 
+use crate::answer::ask;
 use crate::error::{command_error, login_error, MailError};
 
 /// The server's greeting, as part of connecting.
@@ -95,26 +94,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Session<S> {
     /// None where the server has no such folder.
     pub async fn all_mail(&mut self) -> Result<Option<String>, MailError> {
         let inner = self.live()?;
-        let listing = async {
-            let mut names = inner.list(Some(""), Some("*")).await?;
-            let mut found = None;
-            // Read to the end: the answer is over only with its last line.
-            while let Some(name) = names.try_next().await? {
-                if found.is_none()
-                    && name
-                        .attributes()
-                        .iter()
-                        .any(|attribute| matches!(attribute, NameAttribute::All))
-                {
-                    found = Some(name.name().to_string());
-                }
-            }
-            Ok::<_, ImapError>(found)
-        };
-        match timeout(COMMAND, listing).await {
+        match timeout(COMMAND, ask(inner, "LIST \"\" \"*\"")).await {
             Err(_) => Err(self.over(MailError::Timeout("list"))),
             Ok(Err(error)) => Err(self.failed(error, "the server refused to list the folders")),
-            Ok(Ok(found)) => Ok(found),
+            Ok(Ok(answer)) => Ok(answer.all_mail),
         }
     }
 

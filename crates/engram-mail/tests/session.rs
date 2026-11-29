@@ -117,6 +117,30 @@ async fn a_server_with_no_all_mail_folder_has_none() {
 }
 
 #[tokio::test]
+async fn a_refused_folder_listing_is_an_error_not_an_absent_folder() {
+    let mut steps = login_steps();
+    steps.push(expect("LIST", "{tag} NO [THROTTLED] slow down\r\n"));
+    let server = serve(steps);
+    let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
+    assert_eq!(
+        session.all_mail().await,
+        Err(MailError::Throttled {
+            retry_after_s: None
+        })
+    );
+    let mut steps = login_steps();
+    steps.push(expect("LIST", "{tag} NO LIST is not possible now\r\n"));
+    let server = serve(steps);
+    let mut session = Session::open(server.stream, LOGIN).await.expect("logs in");
+    assert_eq!(
+        session.all_mail().await,
+        Err(MailError::Protocol(
+            "the server refused to list the folders"
+        ))
+    );
+}
+
+#[tokio::test]
 async fn a_folder_that_is_not_there_is_no_such_folder() {
     let mut steps = login_steps();
     steps.push(expect(
