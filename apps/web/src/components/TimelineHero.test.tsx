@@ -153,7 +153,8 @@ describe("the Everyday hero", () => {
     expect(text()).toContain("Registration renewal notice. Nothing is tracked until you say yes.");
     expect(text()).toContain("September so far");
     expect(text()).toContain("2,486.40");
-    expect(text()).toContain("Read from 2 receipts and 1 bill · never converted");
+    // The same word as the rows' BILL and DUE tags, and the bill still asking is named.
+    expect(text()).toContain("Read from 2 bills paid and 1 bill due, 1 more not confirmed yet · never converted");
     expect(text()).toContain("No trips planned. When a booking lands in your mail, the trip appears here on its own.");
   });
 
@@ -162,10 +163,10 @@ describe("the Everyday hero", () => {
       today: [],
       laterToday: 0,
       week: [],
-      month: { name: "September", paid: [usd("10.00")], due: [usd("20.00")], receipts: 1, bills: 1 },
+      month: { name: "September", paid: [usd("10.00")], due: [usd("20.00")], receipts: 1, bills: 0, asking: 0 },
       nextTrip: { title: "Lisbon, Nov 2026", days: 1 },
     });
-    expect(text()).toContain("Read from 1 receipt and 1 bill · never converted");
+    expect(text()).toContain("Read from 1 bill paid and 0 bills due · never converted");
     expect(text()).toContain("Lisbon, Nov 2026 · in 1 day");
   });
 

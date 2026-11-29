@@ -104,13 +104,82 @@ export interface LeasePort {
   release(): Promise<void>;
 }
 
+/** What a session, or a run of them, kept and gave up on. */
+export interface SessionCounts {
+  kept: number;
+  gaveUp: number;
+}
+
+/** A session's part in the bell. */
 export interface ActivityPort {
   begin(total: number): void;
   update(done: number, title?: string): void;
-  /** Ends the activity; `line` is said where something is worth saying. */
-  finish(line?: string): void;
+  /** Ends the session's part; the run says what it all came to. */
+  finish(counts: SessionCounts): void;
   locked(): boolean;
   online(): boolean;
+}
+
+/** The bell's job for a run of sessions. */
+export interface RunPort {
+  begin(total: number): void;
+  update(done: number, total: number, title?: string): void;
+  /** Ends the job; the counts are the whole run's. */
+  finish(counts: SessionCounts): void;
+  locked(): boolean;
+  online(): boolean;
+}
+
+/**
+ * One bell job for the sessions of a run. The job opens with the first
+ * session that has work and ends when the run ends; its total grows by
+ * each session's work, and its count is the run's. A session that ends
+ * early adds what it did, not what it planned.
+ */
+export function fetchRun(outer: RunPort): { session: ActivityPort; ended(): void } {
+  let open = false;
+  /** Done and counted in the run's earlier sessions. */
+  let before = 0;
+  let total = 0;
+  let done = 0;
+  let kept = 0;
+  let gaveUp = 0;
+  return {
+    session: {
+      begin(work) {
+        total = before + work;
+        done = 0;
+        if (open) {
+          outer.update(before, total);
+        } else {
+          open = true;
+          outer.begin(total);
+        }
+      },
+      update(count, title) {
+        done = count;
+        outer.update(before + count, total, title);
+      },
+      finish(counts) {
+        before += done;
+        total = before;
+        done = 0;
+        kept += counts.kept;
+        gaveUp += counts.gaveUp;
+      },
+      locked: () => outer.locked(),
+      online: () => outer.online(),
+    },
+    ended() {
+      if (!open) {
+        return;
+      }
+      const counts = { kept, gaveUp };
+      open = false;
+      before = total = done = kept = gaveUp = 0;
+      outer.finish(counts);
+    },
+  };
 }
 
 export interface SessionDeps {
@@ -259,16 +328,6 @@ function sameCursor(a: Cursor, b: Cursor): boolean {
   return (
     a.uidValidity === b.uidValidity && a.newestUid === b.newestUid && a.oldestUid === b.oldestUid && a.done === b.done
   );
-}
-
-const emails = (count: number) => (count === 1 ? "1 email" : `${count} emails`);
-
-/** The one line a session leaves behind, where it has something to say. */
-function lineOf(kept: number, gaveUp: number): string | undefined {
-  if (kept > 0) {
-    return gaveUp > 0 ? `Fetched ${emails(kept)}, ${gaveUp} could not be fetched` : `Fetched ${emails(kept)}`;
-  }
-  return gaveUp > 0 ? `${emails(gaveUp)} could not be fetched` : undefined;
 }
 
 async function underLease(deps: SessionDeps, hold: Hold): Promise<SessionEnd> {
@@ -530,7 +589,7 @@ async function underLease(deps: SessionDeps, hold: Hold): Promise<SessionEnd> {
   } finally {
     // Also when the last save fails: the activity ends with the session.
     if (begun) {
-      activity.finish(lineOf(ingest.report.imported - keptBefore, gaveUp));
+      activity.finish({ kept: ingest.report.imported - keptBefore, gaveUp });
     }
   }
   const kept = ingest.report.imported - keptBefore;
@@ -598,8 +657,18 @@ export type MailCause = "open" | "unlock" | "changed" | "online" | "manual";
 export interface SchedulerPorts {
   /** Runs one session to its end. */
   session(signal: AbortSignal): Promise<SessionEnd>;
-  /** Tells the app how the session ended. */
+  /**
+   * Tells the app how the session ended. An idle end that another session
+   * follows at once is not told: the fetch goes on.
+   */
   tell(state: MailState): void;
+  /**
+   * A run ended: no session follows at once or by the next tick, the run
+   * met trouble, or it was stopped. A run is the sessions that follow each
+   * other: at once, because mail came during one, or by the next tick,
+   * because one ended with mail left to fetch.
+   */
+  ended?(): void;
   now(): number;
 }
 
@@ -645,8 +714,16 @@ export function mailScheduler(ports: SchedulerPorts): MailScheduler {
   /** The end of a throttle's wait. */
   let notBefore = 0;
   let needsPerson = false;
+  /** The run goes on by the next tick: the last session ended with mail left to fetch. */
+  let chained = false;
+  /** The last state told, which a Stop between two parts of a run says again as stopped. */
+  let lastTold: MailState | undefined;
 
   const allowed = (byThePerson: boolean): boolean => byThePerson || (!needsPerson && ports.now() >= notBefore);
+  const tell = (state: MailState) => {
+    lastTold = state;
+    ports.tell(state);
+  };
 
   const after = (end: SessionEnd, stopped: boolean) => {
     const { state } = end;
@@ -663,6 +740,7 @@ export function mailScheduler(ports: SchedulerPorts): MailScheduler {
     } else {
       retryIn = state.kind === "idle" && end.more ? 1 : undefined;
     }
+    chained = !stopped && state.kind === "idle" && end.more;
   };
 
   const start = () => {
@@ -679,13 +757,22 @@ export function mailScheduler(ports: SchedulerPorts): MailScheduler {
       } catch {
         end = { state: { kind: "waiting", reason: "offline" }, more: false };
       }
-      ports.tell(end.state);
       after(end, mine.signal.aborted);
+      return end;
     };
-    running = run().finally(() => {
+    running = run().then((end) => {
       running = undefined;
       controller = undefined;
-      if (again && !mine.signal.aborted && allowed(againByPerson)) {
+      const next = again && !mine.signal.aborted && allowed(againByPerson);
+      // Trouble is told at once and ends the run, also where a session follows.
+      const troubled = end.state.kind !== "idle";
+      if (troubled || !next) {
+        tell(end.state);
+      }
+      if (troubled || (!next && !chained)) {
+        ports.ended?.();
+      }
+      if (next) {
         start();
       }
     });
@@ -723,7 +810,20 @@ export function mailScheduler(ports: SchedulerPorts): MailScheduler {
     stop() {
       again = false;
       againByPerson = false;
-      controller?.abort();
+      // The clock's check goes on, nothing sooner: also not the part of a run planned for the next tick.
+      retryIn = undefined;
+      if (controller) {
+        controller.abort();
+        return;
+      }
+      if (chained) {
+        // Between two parts of a run: the run ends here.
+        chained = false;
+        if (lastTold?.kind === "idle") {
+          tell({ ...lastTold, stopped: true });
+        }
+        ports.ended?.();
+      }
     },
     async settled() {
       while (running) {

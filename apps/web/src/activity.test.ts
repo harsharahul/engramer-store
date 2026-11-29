@@ -6,7 +6,9 @@ import {
   loadActivityLog,
   saveActivityLog,
   unreadCount,
+  withCounted,
   withEntry,
+  type ActivityCounts,
   type ActivityEntry,
 } from "./activity";
 
@@ -51,6 +53,77 @@ describe("the activity log", () => {
     expect(loadActivityLog("a@example.com")).toEqual(log);
     expect(loadActivityLog("b@example.com")).toEqual([]);
     expect(unreadCount(log)).toBe(1);
+  });
+});
+
+describe("a counted line", () => {
+  // A morning, in the device's own day.
+  const at = (hour: number, minute = 0, day = 20) => new Date(2027, 0, day, hour, minute).getTime();
+  const fetched = (counts: ActivityCounts) => `Fetched ${counts.done}, lost ${counts.failed}`;
+  const mail = (id: string, when: number, counts: ActivityCounts, unread = true): ActivityEntry & { counts: ActivityCounts } => ({
+    id,
+    at: when,
+    kind: "fetching-mail",
+    title: fetched(counts),
+    counts,
+    unread,
+  });
+  /** A mail line as a version from before counted lines wrote it. */
+  const uncounted = (id: string, when: number): ActivityEntry => ({
+    id,
+    at: when,
+    kind: "fetching-mail",
+    title: "Fetched 2 emails",
+    unread: true,
+  });
+
+  it("adds into the newest unread line of its kind from the same day, and moves it to the top", () => {
+    const log = [entry("5"), mail("m1", at(9), { done: 3, failed: 0 }), mail("m0", at(8), { done: 1, failed: 0 })];
+    const next = withCounted(log, mail("m2", at(11, 52), { done: 2, failed: 1 }), fetched);
+    expect(next.map((line) => line.id)).toEqual(["m1", "5", "m0"]);
+    expect(next[0]).toEqual({
+      id: "m1",
+      at: at(11, 52),
+      kind: "fetching-mail",
+      title: "Fetched 5, lost 1",
+      counts: { done: 5, failed: 1 },
+      unread: true,
+    });
+    expect(unreadCount(next)).toBe(3);
+  });
+
+  it("leaves a line that was read, or from another day, alone", () => {
+    const read = [mail("m1", at(9), { done: 3, failed: 0 }, false)];
+    const afterRead = withCounted(read, mail("m2", at(10), { done: 1, failed: 0 }), fetched);
+    expect(afterRead.map((line) => [line.id, line.title])).toEqual([
+      ["m2", "Fetched 1, lost 0"],
+      ["m1", "Fetched 3, lost 0"],
+    ]);
+    const yesterday = [mail("m1", at(23, 50, 19), { done: 3, failed: 0 })];
+    const nextDay = withCounted(yesterday, mail("m2", at(0, 10), { done: 1, failed: 0 }), fetched);
+    expect(nextDay.map((line) => line.id)).toEqual(["m2", "m1"]);
+  });
+
+  it("never adds into a line without counts: one an older version wrote", () => {
+    const older = [uncounted("m1", at(9))];
+    const next = withCounted(older, mail("m2", at(10), { done: 1, failed: 0 }), fetched);
+    expect(next.map((line) => [line.id, line.title])).toEqual([
+      ["m2", "Fetched 1, lost 0"],
+      ["m1", "Fetched 2 emails"],
+    ]);
+  });
+
+  it("never adds into a line of another kind", () => {
+    const other: ActivityEntry = { ...mail("p1", at(9), { done: 4, failed: 0 }), kind: "importing" };
+    const next = withCounted([other], mail("m2", at(10), { done: 1, failed: 0 }), fetched);
+    expect(next.map((line) => line.id)).toEqual(["m2", "p1"]);
+    expect(next[1]).toEqual(other);
+  });
+
+  it("keeps its counts through a reload", () => {
+    const log = withCounted([], mail("m1", at(9), { done: 3, failed: 0 }), fetched);
+    saveActivityLog("a@example.com", log);
+    expect(loadActivityLog("a@example.com")[0]?.counts).toEqual({ done: 3, failed: 0 });
   });
 });
 

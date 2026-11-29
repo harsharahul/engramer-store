@@ -189,6 +189,20 @@ describe("ProfileMail", () => {
     expect(app.stopMailFetch).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps Stop while more mail is left to fetch, and offers Fetch mail now once stopped", async () => {
+    connected();
+    app.mailLive = { kind: "idle", lastChecked: NOW, kept: 500, more: true };
+    await show();
+    expect(container.textContent).toContain("More mail is left to fetch. The fetch goes on within a minute.");
+    expect(button("Fetch mail now")).toBeUndefined();
+    await press("Stop");
+    expect(app.stopMailFetch).toHaveBeenCalledTimes(1);
+    app.mailLive = { kind: "idle", lastChecked: NOW, kept: 500, more: true, stopped: true };
+    await show();
+    expect(button("Stop")).toBeUndefined();
+    expect(button("Fetch mail now")).toBeDefined();
+  });
+
   it("does not say that no mailbox is connected when one is and it was not checked yet", async () => {
     connected();
     await show();
@@ -218,6 +232,10 @@ describe("ProfileMail", () => {
     app.mailLive = { kind: "refused", reason: "no-secret" };
     await show();
     expect(container.textContent).toContain("The account holds no password for this mailbox.");
+    // The form keeps the rows' rhythm, as the Connect form does: the button sits clear of the next divider.
+    const form = container.querySelector('input[name="mail-password"]')!.closest("form")!;
+    expect(form.classList.contains("tw:pb-3")).toBe(true);
+    expect(button("Save password")!.parentElement!.classList.contains("tw:mt-3")).toBe(true);
     type("mail-password", "an app password");
     await press("Save password");
     expect(app.retypeMailPassword).toHaveBeenCalledWith("an app password");

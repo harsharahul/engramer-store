@@ -32,12 +32,20 @@ export interface ActivityJob {
   stop?: () => void;
 }
 
+/** What a counted line counts: what went through, and what did not. */
+export interface ActivityCounts {
+  done: number;
+  failed: number;
+}
+
 export interface ActivityEntry {
   id: string;
   at: number;
   kind: ActivityKind;
   title: string;
   detail?: string;
+  /** A counted line: a later one of its kind on the same day adds into it while it is unread. */
+  counts?: ActivityCounts;
   unread: boolean;
 }
 
@@ -74,6 +82,32 @@ export function clearActivityLog(account: string): void {
 /** Newest first, capped. */
 export function withEntry(log: readonly ActivityEntry[], entry: ActivityEntry): ActivityEntry[] {
   return [entry, ...log].slice(0, ACTIVITY_LOG_LIMIT);
+}
+
+const sameDay = (a: number, b: number): boolean => new Date(a).toDateString() === new Date(b).toDateString();
+
+/**
+ * Adds a counted line. While the newest line of its kind from the same
+ * day is unread and counted, the new counts add into it: one line, with
+ * its title made again from the sum, at the newest time, at the top. Once
+ * the person has read it, the next one is a line of its own.
+ */
+export function withCounted(
+  log: readonly ActivityEntry[],
+  entry: ActivityEntry & { counts: ActivityCounts },
+  title: (counts: ActivityCounts) => string,
+): ActivityEntry[] {
+  const index = log.findIndex((line) => line.kind === entry.kind);
+  const into = index === -1 ? undefined : log[index];
+  if (!into || !into.unread || !into.counts || !sameDay(into.at, entry.at)) {
+    return withEntry(log, entry);
+  }
+  const counts = { done: into.counts.done + entry.counts.done, failed: into.counts.failed + entry.counts.failed };
+  const merged: ActivityEntry = { ...into, at: entry.at, counts, title: title(counts), unread: true };
+  return withEntry(
+    log.filter((_, at) => at !== index),
+    merged,
+  );
 }
 
 export function unreadCount(log: readonly ActivityEntry[]): number {

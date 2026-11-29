@@ -166,6 +166,28 @@ describe("the timeline list", () => {
     expect(order(".tln-row, .tln-now").map((el) => el.getAttribute("data-id") ?? "now")).toEqual(["tokyo", "now", "dinner"]);
   });
 
+  it("each day's heading and its rows sit in one block, so a heading leaves with its day", () => {
+    // Sticky headings in one shared parent stay pinned for the whole list and pile up;
+    // each in its own day's block is pushed out by the next day's.
+    const now = new Date("2026-09-08T08:40:00").getTime();
+    render({
+      now,
+      rows: [
+        row("rent", "bill", "2026-09-01", "09:00", { past: true }),
+        row("gym", "event", "2026-09-01", "18:00", { past: true }),
+        row("dinner", "event", "2026-09-08", "19:30"),
+      ],
+    });
+    const days = [...container.querySelectorAll(".tln-day")];
+    expect(days).toHaveLength(2);
+    expect(days.map((day) => day.firstElementChild?.classList.contains("tln-dayh"))).toEqual([true, true]);
+    expect([...days[0]!.querySelectorAll(".tln-row")].map((el) => el.getAttribute("data-id"))).toEqual(["rent", "gym"]);
+    expect([...days[1]!.querySelectorAll(".tln-row")].map((el) => el.getAttribute("data-id"))).toEqual(["dinner"]);
+    // Quiet days sit between two days, and today's now line inside today.
+    expect(container.querySelector(".tln-day .tln-gap")).toBeNull();
+    expect(days[1]!.querySelector(".tln-now")).not.toBeNull();
+  });
+
   it("quiet days and past rows", () => {
     const now = new Date("2026-09-08T08:40:00").getTime();
     render({ now, rows: [row("rent", "bill", "2026-09-01", "09:00", { past: true }), row("dinner", "event", "2026-09-08", "19:30")] });

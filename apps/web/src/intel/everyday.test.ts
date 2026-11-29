@@ -52,6 +52,8 @@ describe("everydayOf", () => {
       due: [usd("65.00")],
       receipts: 2,
       bills: 1,
+      // The car registration renewal still waits for a yes: named, not summed.
+      asking: 1,
     });
     expect(day.nextTrip).toBeUndefined();
   });
@@ -95,7 +97,9 @@ describe("the cards from the library", () => {
     ];
     const rows = await rowsOf(files, { plans: [], dismissed: new Set(), excluded: new Set(), assembling: true }, NOW);
     const day = everydayOf(rows, [], NOW);
-    expect(day.month).toEqual({ name: "September", paid: [usd("2400.00")], due: [usd("65.00")], receipts: 1, bills: 1 });
+    // The statement still asks: it shows on the Timeline, and is named as not confirmed yet, not summed.
+    expect(day.month).toEqual({ name: "September", paid: [usd("2400.00")], due: [usd("65.00")], receipts: 1, bills: 1, asking: 1 });
+    expect(rows.find((row) => row.fileIds[0] === "rent")?.tag).toBe("BILL");
     expect(day.needsYes?.title).toBe("Invoice due");
   });
 });

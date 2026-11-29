@@ -186,13 +186,28 @@ export function TimelineList(props: {
 
   const here = tripOn(today);
   const items: ReactNode[] = [];
+  // Each day's heading and rows sit in one block: a sticky heading then
+  // leaves with its day, pushed out by the next day's heading, where
+  // headings that share one parent stay pinned and pile up.
+  let day: { iso: string; nodes: ReactNode[] } | undefined;
+  const push = (node: ReactNode) => (day ? day.nodes.push(node) : items.push(node));
+  const closeDay = () => {
+    if (day) {
+      items.push(
+        <div key={`days:${day.iso}`} className="tln-day">
+          {day.nodes}
+        </div>,
+      );
+      day = undefined;
+    }
+  };
   let placed = false;
   const placeNow = () => {
     if (placed) {
       return;
     }
     placed = true;
-    items.push(
+    push(
       <div key="now" ref={nowRef} className={`tln-now${here ? " tln-in" : ""}`}>
         <div className="tln-t">
           <Clock />
@@ -212,6 +227,7 @@ export function TimelineList(props: {
     // Today's timed rows meet the now line at their real instant, as "past" does.
     const later = row.day > today || (row.day === today && row.time !== undefined && row.at > props.now);
     if (row.day !== previous) {
+      closeDay();
       if (later && row.day > today) {
         placeNow();
       }
@@ -227,15 +243,16 @@ export function TimelineList(props: {
         );
       }
       const trip = tripOn(row.day);
-      const day = row.day;
-      items.push(
+      const iso = row.day;
+      day = { iso, nodes: [] };
+      push(
         <div
-          key={`day:${day}`}
+          key={`day:${iso}`}
           ref={(el) => {
             if (el) {
-              dayRefs.current.set(day, el);
+              dayRefs.current.set(iso, el);
             } else {
-              dayRefs.current.delete(day);
+              dayRefs.current.delete(iso);
             }
           }}
           className={`tln-dayh${trip ? " tln-in" : ""}`}
@@ -243,11 +260,11 @@ export function TimelineList(props: {
           <div />
           <div className="tln-rail" />
           <div className="tln-lbl">
-            {dayLabel(day)}
-            {day === today && <span className="tln-pill">TODAY</span>}
+            {dayLabel(iso)}
+            {iso === today && <span className="tln-pill">TODAY</span>}
             {trip && (
               <span className="tln-tday">
-                {tripName(trip)} · day {dayNumber(day) - dayNumber(trip.start!) + 1}
+                {tripName(trip)} · day {dayNumber(iso) - dayNumber(trip.start!) + 1}
               </span>
             )}
           </div>
@@ -258,7 +275,7 @@ export function TimelineList(props: {
     if (later) {
       placeNow();
     }
-    items.push(
+    push(
       <TimelineRow
         key={row.id}
         row={row}
@@ -295,7 +312,12 @@ export function TimelineList(props: {
       />,
     );
   }
+  // Everything shown lies before the now line: it closes today's block, or follows the last day's.
+  if (day?.iso !== today) {
+    closeDay();
+  }
   placeNow();
+  closeDay();
 
   return (
     <div ref={list} className="tln-list">

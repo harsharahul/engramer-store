@@ -1,7 +1,30 @@
 import { describe, expect, it } from "vitest";
 import type { MailState } from "./live";
 import type { Skipped } from "./mailbox";
-import { asksForPassword, connectSentence, skippedSentence, stateSentence } from "./states";
+import { asksForPassword, canStop, connectSentence, fetchedLine, skippedSentence, stateSentence } from "./states";
+
+describe("fetchedLine", () => {
+  it("says what a run kept and what it gave up on, and nothing for neither", () => {
+    expect(fetchedLine(5, 0)).toBe("Fetched 5 emails");
+    expect(fetchedLine(1, 0)).toBe("Fetched 1 email");
+    expect(fetchedLine(2, 1)).toBe("Fetched 2 emails, 1 could not be fetched");
+    expect(fetchedLine(0, 3)).toBe("3 emails could not be fetched");
+    expect(fetchedLine(0, 0)).toBeUndefined();
+  });
+});
+
+describe("canStop", () => {
+  it("offers Stop while a run fetches or goes on within a minute, and not otherwise", () => {
+    const at = 1_784_256_265_000;
+    expect(canStop({ kind: "fetching", done: 1, total: 3 })).toBe(true);
+    expect(canStop({ kind: "idle", lastChecked: at, kept: 500, more: true })).toBe(true);
+    expect(canStop({ kind: "idle", lastChecked: at, kept: 500, more: true, stopped: true })).toBe(false);
+    expect(canStop({ kind: "idle", lastChecked: at, kept: 0 })).toBe(false);
+    expect(canStop({ kind: "waiting", reason: "offline" })).toBe(false);
+    expect(canStop({ kind: "refused", reason: "login" })).toBe(false);
+    expect(canStop({ kind: "off" })).toBe(false);
+  });
+});
 
 const AT = 1_784_256_265_000;
 /** A clock the tests can read: the minutes of the hour. */

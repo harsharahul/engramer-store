@@ -43,7 +43,9 @@ import { clearDecisions, decide, decided } from "./decisions";
 import { clearMail, MAIL_EVENT, mailEvents, type Mailbox } from "./mail/mailbox";
 import { acquireLease, leaseDevice, releaseLease } from "./mail/lease";
 import type { MailState } from "./mail/live";
+import { mailBell } from "./mail/bell";
 import { accountSecrets } from "./mail/secret";
+import { fetchedLine } from "./mail/states";
 import { wireMail } from "./mail/wire";
 import { forgetSettings, pullSettings } from "./settingsync";
 import { deletionProof } from "./accountdeletion";
@@ -110,7 +112,9 @@ import {
   loadActivityLog,
   saveActivityLog,
   clearActivityLog,
+  withCounted,
   withEntry,
+  type ActivityCounts,
   type ActivityEntry,
   type ActivityJob,
   type ActivityKind,
@@ -424,6 +428,8 @@ interface StoreState {
   updateActivity: (patch: Partial<ActivityJob>) => void;
   /** Ends the job and records what it did; empty outcomes are entries too. */
   finishActivity: (kind: ActivityKind, title: string, detail?: string) => void;
+  /** Ends the job with a counted line, which adds into the day's unread line of its kind. */
+  finishCountedActivity: (kind: ActivityKind, counts: ActivityCounts, title: (counts: ActivityCounts) => string) => void;
   dismissActivity: (id: string) => void;
   clearActivity: () => void;
   markActivityRead: () => void;
@@ -1684,6 +1690,10 @@ export const useStore = create<StoreState>((set, get) => {
       return await runMailImport(sources, mailTarget);
     } finally {
       releaseTransferLock();
+      // What was stored counts against the storage: the figures follow.
+      void get()
+        .refreshUsage()
+        .catch(() => {});
     }
   };
 
@@ -1727,40 +1737,33 @@ export const useStore = create<StoreState>((set, get) => {
       acquire: (name) => acquireLease(name, leaseDevice()),
       release: (name) => releaseLease(name, leaseDevice()),
     },
-    activity: {
-      begin: (total) => {
-        holdTransferLock();
-        get().beginActivity({
-          kind: "fetching-mail",
-          title: "Fetching mail",
-          done: 0,
-          total,
-          failed: 0,
-          stop: () => mailWiring.stop(),
-        });
-        set({ mailLive: { kind: "fetching", done: 0, total } });
+    // A run of fetches in the bell and in Profile (mail/bell.ts): one job, one counted line.
+    activity: mailBell({
+      slot: {
+        job: () => get().activity.job,
+        begin: (job) => get().beginActivity(job),
+        update: (patch) => get().updateActivity(patch),
+        finishCounted: (counts) =>
+          get().finishCountedActivity("fetching-mail", counts, (sum) => fetchedLine(sum.done, sum.failed) ?? ""),
+        clear: () => {
+          if (get().activity.job?.kind === "fetching-mail") {
+            set({ activity: { ...get().activity, job: null } });
+          }
+        },
       },
-      update: (done, title) => {
-        const job = get().activity.job;
-        if (job?.kind === "fetching-mail") {
-          get().updateActivity({ done, ...(title ? { current: title } : {}) });
-          set({ mailLive: { kind: "fetching", done, total: job.total } });
-        }
-      },
-      finish: (line) => {
-        releaseTransferLock();
-        if (line) {
-          get().finishActivity("fetching-mail", line);
-        } else if (get().activity.job?.kind === "fetching-mail") {
-          // Nothing worth a line: the job ends and leaves no entry.
-          set({ activity: { ...get().activity, job: null } });
-        }
-      },
+      live: (state) => set({ mailLive: state }),
+      hold: holdTransferLock,
+      release: releaseTransferLock,
+      refreshUsage: () =>
+        void get()
+          .refreshUsage()
+          .catch(() => {}),
+      stop: () => mailWiring.stop(),
       // Locked is the vault without its keys, and nothing else: a library
       // that is not in step yet is brought in step by the session itself.
       locked: () => get().session === null,
       online: () => typeof navigator === "undefined" || navigator.onLine !== false,
-    },
+    }),
     tell: (state) => set({ mailLive: state }),
     now: () => Date.now(),
   });
@@ -1868,6 +1871,25 @@ export const useStore = create<StoreState>((set, get) => {
       };
       const log = withEntry(get().activity.log, entry);
       set({ activity: { job: null, log } });
+      const account = get().session?.email;
+      if (account) {
+        saveActivityLog(account, log);
+      }
+    },
+    finishCountedActivity: (kind, counts, title) => {
+      const at = Date.now();
+      const entry = {
+        id: `${at.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        at,
+        kind,
+        title: title(counts),
+        counts,
+        unread: true,
+      };
+      const log = withCounted(get().activity.log, entry, title);
+      // Only the job of this kind ends: another one that took the slot keeps it.
+      const job = get().activity.job;
+      set({ activity: { job: job?.kind === kind ? null : job, log } });
       const account = get().session?.email;
       if (account) {
         saveActivityLog(account, log);
