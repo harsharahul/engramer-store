@@ -19,7 +19,7 @@ engram-core = { path = "../../../crates/engram-core" }
 engram-ffi = { path = "../../../crates/engram-ffi" }
 engram-local = { path = "../../../crates/engram-local" }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "blocking"] }
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 http = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,6 +28,12 @@ url = "2"
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 tauri-plugin-autostart = "2"
 notify = "8"
+
+# Reading a mailbox is the Mac app's: the reader, and the secure socket it
+# reads over.
+[target.'cfg(target_os = "macos")'.dependencies]
+engram-mail = { path = "../../../crates/engram-mail" }
+tokio-native-tls = "0.3"
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 security-framework = "3"

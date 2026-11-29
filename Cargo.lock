@@ -1238,6 +1238,7 @@ dependencies = [
  "engram-core",
  "engram-ffi",
  "engram-local",
+ "engram-mail",
  "http",
  "notify",
  "objc2",
@@ -1260,6 +1261,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
  "tokio",
+ "tokio-native-tls",
  "url",
 ]
 

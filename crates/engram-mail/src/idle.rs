@@ -22,6 +22,10 @@ const COMMAND: Duration = Duration::from_secs(60);
 /// How long one wait lasts when nothing happens.
 const REARM: Duration = Duration::from_secs(25 * 60);
 
+/// What `wait_for_mail` answers on a server that does not announce new
+/// mail. The session goes on, and the caller checks by the clock instead.
+pub const WAIT_REFUSED: MailError = MailError::Protocol("the server does not announce new mail");
+
 /// How a wait ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Waited {
@@ -42,8 +46,8 @@ pub enum Waited {
 /// listing, a fetch) is new mail at once, with no wait: the listing that
 /// was under way may not hold it.
 ///
-/// A server that does not announce new mail answers `Protocol`, and the
-/// session goes on as well: the caller checks by the clock instead.
+/// A server that does not announce new mail answers `WAIT_REFUSED`, and
+/// the session goes on as well: the caller checks by the clock instead.
 ///
 /// To end a wait, notify `stop`. A wait that is dropped leaves the server
 /// waiting, so it ends the session.
@@ -51,7 +55,6 @@ pub async fn wait_for_mail<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug
     session: &mut Session<S>,
     stop: &Notify,
 ) -> Result<Waited, MailError> {
-    const REFUSED: &str = "the server does not announce new mail";
     if session.take_news() {
         return Ok(Waited::NewMail);
     }
@@ -91,7 +94,7 @@ pub async fn wait_for_mail<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug
                 Failed::No { throttled: true } => MailError::Throttled {
                     retry_after_s: None,
                 },
-                _ => MailError::Protocol(REFUSED),
+                _ => WAIT_REFUSED,
             });
         }
         Ok(Ok(begun)) => begun,
