@@ -232,6 +232,10 @@ describe("ProfileMail", () => {
     app.mailLive = { kind: "refused", reason: "no-secret" };
     await show();
     expect(container.textContent).toContain("The account holds no password for this mailbox.");
+    // The form keeps the rows' rhythm, as the Connect form does: the button sits clear of the next divider.
+    const form = container.querySelector('input[name="mail-password"]')!.closest("form")!;
+    expect(form.classList.contains("tw:pb-3")).toBe(true);
+    expect(button("Save password")!.parentElement!.classList.contains("tw:mt-3")).toBe(true);
     type("mail-password", "an app password");
     await press("Save password");
     expect(app.retypeMailPassword).toHaveBeenCalledWith("an app password");

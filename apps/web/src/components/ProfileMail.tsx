@@ -211,7 +211,8 @@ function PasswordAgain(props: { kind: MailboxKind; retype: (secret: string) => P
     }
   };
   return (
-    <form onSubmit={(event) => void submit(event)}>
+    // The rows' rhythm, as the Connect form keeps it: the button sits clear of the next row's divider.
+    <form className="tw:pb-3" onSubmit={(event) => void submit(event)}>
       <label className="field">
         <span>Password for this mailbox</span>
         <input
@@ -223,9 +224,11 @@ function PasswordAgain(props: { kind: MailboxKind; retype: (secret: string) => P
         />
       </label>
       {refusal && <div className="error-text">{refusal}</div>}
-      <Button type="submit" variant="secondary" disabled={!secret || busy}>
-        {busy ? "Checking…" : "Save password"}
-      </Button>
+      <div className="tw:mt-3">
+        <Button type="submit" variant="secondary" disabled={!secret || busy}>
+          {busy ? "Checking…" : "Save password"}
+        </Button>
+      </div>
     </form>
   );
 }
