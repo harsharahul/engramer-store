@@ -18,6 +18,7 @@ import {
 } from "@engramer/crypto";
 import { buildApp } from "../src/app.js";
 import { claimGeneration, mintGeneration } from "../src/db.js";
+import { acquireLease } from "../src/routes/leases.js";
 import { totpAt } from "../src/totp.js";
 
 /**
@@ -422,6 +423,31 @@ describe.skipIf(!adminUrl)("postgres metadata backend", () => {
       now,
     );
     expect(await mintGeneration(app.db, fresh)).toBe(1);
+  });
+
+  it("gives a lease to exactly one of twenty devices asking at once", async () => {
+    // Each acquire is its own transaction on its own connection. The upsert
+    // is one statement: the losers wait on the winner's row, then re-check
+    // it and find it held, so none of them takes it over.
+    const now = Date.now();
+    const owner = await app.db.get<{ id: number }>(
+      "INSERT INTO users (email, login_key_digest, key_attributes, created_at) VALUES (?, ?, ?, ?) RETURNING id",
+      "lease-race@example.com",
+      "digest",
+      "{}",
+      now,
+    );
+    const uid = Number(owner!.id);
+    const answers = await Promise.all(
+      Array.from({ length: 20 }, (_, i) => acquireLease(app.db, uid, "mail-pg-race-01", `device-${i}`, 60_000, now)),
+    );
+    expect(answers.filter((answer) => answer.held)).toHaveLength(1);
+    expect(new Set(answers.map((answer) => answer.until))).toEqual(new Set([now + 60_000]));
+    const seq = await app.db.get<{ last_seq: number }>("SELECT last_seq FROM users WHERE id = ?", uid);
+    expect(Number(seq!.last_seq)).toBe(1);
+    // Past its time another device takes it, and the first one is refused.
+    expect((await acquireLease(app.db, uid, "mail-pg-race-01", "late", 60_000, now + 60_001)).held).toBe(true);
+    expect((await acquireLease(app.db, uid, "mail-pg-race-01", "device-0", 60_000, now + 60_002)).held).toBe(false);
   });
 
   it("lets only one of two overlapping commits claim a file's generation", async () => {
