@@ -143,6 +143,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Session<S> {
         let Some(first) = after.checked_add(1) else {
             return Ok(Vec::new());
         };
+        // A server shows a connection what arrived only when the connection
+        // asks. Without this, a search that follows the news another
+        // connection was told of still sees the folder as it was, and
+        // finds nothing new.
+        self.ask(
+            COMMAND,
+            "search",
+            "the server refused a check for new mail",
+            "NOOP",
+        )
+        .await?;
         // "first:*" names the newest message whatever its UID, so a server
         // answers with it even when nothing is new.
         let mut uids: Vec<u32> = self

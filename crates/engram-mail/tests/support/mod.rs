@@ -331,8 +331,18 @@ async fn play(
             }
             Step::Expect { command, reply } => {
                 watch.waits_for(command);
-                let Some((tag, text)) = next_line(&mut server, &seen).await? else {
-                    return Ok(());
+                let (tag, text) = loop {
+                    let Some((tag, text)) = next_line(&mut server, &seen).await? else {
+                        return Ok(());
+                    };
+                    // A client may ask for news at any time. A script that
+                    // does not look at that answers it and goes on.
+                    if text == "NOOP" && command != "NOOP" {
+                        let done = format!("{tag} OK NOOP completed\r\n");
+                        let _ = server.write_all(done.as_bytes()).await;
+                        continue;
+                    }
+                    break (tag, text);
                 };
                 if !text.starts_with(command) {
                     return Err(format!("expected {command}, got {text}"));
