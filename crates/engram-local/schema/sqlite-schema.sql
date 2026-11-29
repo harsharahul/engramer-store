@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS folders (
       blocked_until BIGINT NOT NULL DEFAULT 0,
       last_failure BIGINT NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS leases (
+      user_id BIGINT NOT NULL REFERENCES users(id),
+      name TEXT NOT NULL,
+      device TEXT NOT NULL,
+      until_ms BIGINT NOT NULL,
+      PRIMARY KEY (user_id, name)
+    );
     CREATE TABLE IF NOT EXISTS invites (
       token TEXT PRIMARY KEY,
       created_by BIGINT NOT NULL REFERENCES users(id),

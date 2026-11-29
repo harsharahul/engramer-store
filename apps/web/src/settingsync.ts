@@ -32,6 +32,7 @@ import { factsEnabled, setFactsEnabled } from "./intel/scan";
 import { semanticEnabled, setSemanticEnabled } from "./intel/semantic";
 import { idleLockMinutes, setIdleLockMinutes } from "./idlelock";
 import { mergePins, pinnedKeys } from "./keypins";
+import { applyMail, mailForSync } from "./mail/mailbox";
 import { onSettingChanged } from "./settingsbus";
 import { readingWindowMonths, setReadingWindowMonths } from "./intel/reading";
 import { assembleTripsEnabled, setAssembleTripsEnabled } from "./intel/trips";
@@ -69,6 +70,11 @@ export interface SyncedSettings {
    * trips, notices read, recent searches. Merged by union, never
    * overwritten; absent means the blob predates them. */
   decisions?: Decisions;
+  /** What the account says about its mailbox: a `MailSection`
+   * (mail/mailbox.ts, which owns its merge), or a later format's section
+   * carried whole. It holds no password. Absent means the blob predates
+   * mail, or a build from before mail wrote it. */
+  mail?: unknown;
 }
 
 /** Fires after a remote blob is applied, so open views re-read the
@@ -97,13 +103,15 @@ function writeMark(account: string, updatedAt: number): void {
   }
 }
 
-/** This device's switches, plus the account's decisions when the
- * account is known (a snapshot taken without one carries no decisions,
- * so it can never wipe them). */
+/** This device's switches, plus the account's decisions and its mailbox
+ * when the account is known (a snapshot taken without one carries
+ * neither, so it can never wipe them). */
 export function snapshotSettings(account?: string): SyncedSettings {
   const policy = loadPolicy();
+  const mail = account ? mailForSync(account) : undefined;
   return {
     ...(account ? { decisions: loadDecisions(account) } : {}),
+    ...(mail !== undefined ? { mail } : {}),
     version: 1,
     ocr: ocrEnabled(),
     semantic: semanticEnabled(),
@@ -133,8 +141,8 @@ let applying = false;
 
 /**
  * Writes a remote blob into the local setters. Returns whether this
- * device held decisions the blob lacked, in which case the caller pushes
- * the union so the account converges on it.
+ * device held decisions the blob lacked, or a newer word on the mailbox,
+ * in which case the caller pushes so the account converges on it.
  */
 export function applySettings(values: SyncedSettings, account?: string): boolean {
   let knewMore = false;
@@ -143,6 +151,7 @@ export function applySettings(values: SyncedSettings, account?: string): boolean
     applyInner(values);
     if (account) {
       knewMore = applyDecisions(account, values.decisions);
+      knewMore = applyMail(account, values.mail) || knewMore;
     }
   } finally {
     applying = false;
