@@ -13,8 +13,10 @@
 mod answer;
 mod error;
 mod fetch;
+mod idle;
 mod session;
 
 pub use error::MailError;
 pub use fetch::{Listed, RANGE_MAX};
+pub use idle::{wait_for_mail, Waited};
 pub use session::{Folder, Login, Session};
