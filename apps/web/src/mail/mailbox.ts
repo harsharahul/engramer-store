@@ -77,6 +77,8 @@ export interface MailSection {
 /** The first fetch takes the last year; "Fetch older mail" moves it back. */
 export const MAIL_WINDOW_DAYS = 365;
 export const MAIL_SKIPPED_MAX = 50;
+/** After this many failed tries a message is given up on, and shown as skipped. */
+export const MAIL_TRIES_MAX = 3;
 export const MAIL_ENDED_MAX = 8;
 const REASON_MAX = 12;
 const KEY_MAX = 24;
@@ -146,8 +148,23 @@ export function withSkipped(mailbox: Mailbox, key: string, reason: string, atLea
   const before = mailbox.skipped.find((entry) => entry.key === kept);
   const tries = Math.max((before?.tries ?? 0) + 1, atLeast);
   const entry: Skipped = { key: kept, reason: reason.slice(0, REASON_MAX), tries };
-  const rest = mailbox.skipped.filter((other) => other.key !== kept);
-  return { ...mailbox, skipped: [...rest, entry].slice(-MAIL_SKIPPED_MAX) };
+  const all = [...mailbox.skipped.filter((other) => other.key !== kept), entry];
+  if (all.length <= MAIL_SKIPPED_MAX) {
+    return { ...mailbox, skipped: all };
+  }
+  // Room is made by the oldest message that only waits for another try:
+  // its count starts again. A message that was given up on is never
+  // forgotten, so a list full of them takes no further one.
+  const waiting = all.findIndex((other) => other.tries < MAIL_TRIES_MAX);
+  if (waiting === -1) {
+    return mailbox;
+  }
+  return { ...mailbox, skipped: all.filter((_, index) => index !== waiting) };
+}
+
+/** Whether the list holds as many given-up messages as it can: no further one can be given up on. */
+export function skippedFull(mailbox: Mailbox): boolean {
+  return mailbox.skipped.filter((entry) => entry.tries >= MAIL_TRIES_MAX).length >= MAIL_SKIPPED_MAX;
 }
 
 /** Forgets a message's failed tries: it came through. The same record when there were none. */

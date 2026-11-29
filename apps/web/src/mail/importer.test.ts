@@ -480,7 +480,9 @@ describe("one path stores a message, imported or fetched", () => {
     const rig = fakeTarget({ failOnce: new Set(["Gas.email"]) });
     const ingest = mailIngest(rig.target, FOLDER);
     expect(await ingest.ingest(utf8.encode(unreadable("Broken")), fetched(1), "Message 1")).toBe("skipped");
-    expect(await ingest.ingest(utf8.encode(message("Gas")), fetched(2), "Message 2")).toBe("skipped");
+    // The library did not take it: that says nothing against the message,
+    // and a caller that counts failed tries must not count this one.
+    expect(await ingest.ingest(utf8.encode(message("Gas")), fetched(2), "Message 2")).toBe("unstored");
     expect(ingest.report.skipped.map((entry) => entry.name)).toEqual(["Broken", "Gas"]);
     expect(ingest.holds("<Gas@example.com>")).toBe(false);
     // The next try stores it.

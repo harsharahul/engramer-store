@@ -16,7 +16,7 @@ import {
   type MailTransport,
   type SessionEnd,
 } from "./live";
-import { icloudPreset, imapPreset, skipKey, type Mailbox } from "./mailbox";
+import { icloudPreset, imapPreset, skipKey, withSkipped, type Mailbox } from "./mailbox";
 import { SESSION_MAX, TRIES_MAX } from "./worklist";
 
 const NOW = 1_784_256_265_000;
@@ -108,6 +108,8 @@ class FakeLibrary implements MailIngest {
   report: ImportReport = { imported: 0, alreadyPresent: 0, skipped: [], attachments: 0, dates: 0 };
   /** Answers to give for a message, in order, before the usual one. */
   scripted = new Map<string, { said: Ingested; reason?: string }[]>();
+  /** Messages that handing in fails for outright. */
+  throws = new Set<string>();
 
   holds(key: string): boolean {
     return this.keys.has(key);
@@ -120,10 +122,13 @@ class FakeLibrary implements MailIngest {
   async ingest(raw: Uint8Array, origin: MessageOrigin, name: string): Promise<Ingested> {
     const head = new TextDecoder().decode(raw.subarray(0, 120));
     const key = /Message-ID: (<[^>]+>)/.exec(head)?.[1] ?? `nomid:${raw.length}`;
+    if (this.throws.has(key)) {
+      throw new Error("the message could not be taken apart");
+    }
     const scripted = this.scripted.get(key)?.shift();
-    if (scripted?.said === "skipped") {
+    if (scripted?.said === "skipped" || scripted?.said === "unstored") {
       this.report.skipped.push({ name, reason: scripted.reason ?? "not an email" });
-      return "skipped";
+      return scripted.said;
     }
     if (this.keys.has(key)) {
       this.report.alreadyPresent++;
@@ -183,6 +188,11 @@ function setup(mailbox: Mailbox | undefined = imapPreset("sam@example.com", "ima
   };
   /** What bringing the library in step with the server does, before a session lists. */
   const inStep = { run: async () => {}, calls: 0 };
+  /** The minute tick, as a running session hears it. */
+  const ticker = {
+    heard: new Set<() => void>(),
+    fire: () => ticker.heard.forEach((run) => run()),
+  };
   const session = (): Promise<SessionEnd> =>
     runMailSession({
       transport: server,
@@ -196,6 +206,10 @@ function setup(mailbox: Mailbox | undefined = imapPreset("sam@example.com", "ima
       activity,
       now: () => clock.now,
       signal: controller.signal,
+      onTick(run) {
+        ticker.heard.add(run);
+        return () => void ticker.heard.delete(run);
+      },
     });
   /** Sessions until none has work left; answers the last one's end. */
   const untilQuiet = async (): Promise<SessionEnd> => {
@@ -207,7 +221,7 @@ function setup(mailbox: Mailbox | undefined = imapPreset("sam@example.com", "ima
     }
     throw new Error("the sessions did not come to an end");
   };
-  return { server, library, controller, clock, settings, lease, activity, inStep, session, untilQuiet };
+  return { server, library, controller, clock, settings, lease, activity, inStep, ticker, session, untilQuiet };
 }
 
 describe("runMailSession", () => {
@@ -524,35 +538,195 @@ describe("runMailSession", () => {
     expect(t.settings.held!.cursor.INBOX!.done).toBe(true);
   });
 
-  it("finishes an email whose attachment failed by handing it in again, and names it when that does not help", async () => {
+  it("finishes an email whose attachment failed by handing it in again, fetches it again in later sessions, and names it after three", async () => {
     const t = setup();
     t.server.deliver(2);
+    // The first is whole at the second hand-in; the second never is.
     t.library.scripted.set("<m1@example.com>", [{ said: "partial" }]);
-    t.library.scripted.set("<m2@example.com>", [{ said: "partial" }, { said: "partial" }, { said: "partial" }]);
+    t.library.scripted.set(
+      "<m2@example.com>",
+      Array.from({ length: 3 * TRIES_MAX }, () => ({ said: "partial" as const })),
+    );
+    const first = await t.session();
+    // A file that the library did not take is storage trouble: the session waits.
+    expect(first.state).toEqual({ kind: "waiting", reason: "offline" });
+    expect(t.settings.held!.skipped).toEqual([{ key: skipKey(7, 2), reason: "partial", tries: 1 }]);
     await t.untilQuiet();
-    // Each was fetched once: the bytes in hand are handed in again.
-    expect(t.server.fetched().sort()).toEqual([1, 2]);
+    // The bytes in hand were handed in again, so the first was fetched once.
+    expect(t.server.fetched().filter((uid) => uid === 1).length).toBe(1);
+    // The second is held, and still it was fetched again while a file of it was owed.
+    expect(t.server.fetched().filter((uid) => uid === 2).length).toBe(TRIES_MAX);
     expect(t.settings.held!.skipped).toEqual([{ key: skipKey(7, 2), reason: "partial", tries: TRIES_MAX }]);
+    expect(t.settings.held!.cursor.INBOX!.done).toBe(true);
   });
 
-  it("tries a message again when the library did not take it, three times and no more", async () => {
+  it("counts nothing against a message when the library does not take it, and waits", async () => {
+    const t = setup();
+    t.server.deliver(3);
+    t.library.scripted.set("<m2@example.com>", [{ said: "unstored", reason: "could not be stored: the server refused" }]);
+    const end = await t.session();
+    expect(end.state).toEqual({ kind: "waiting", reason: "offline" });
+    expect(end.more).toBe(true);
+    expect(t.settings.held!.skipped).toEqual([]);
+    // The cursor did not pass it.
+    expect(t.settings.held!.cursor.INBOX!.oldestUid).toBe(3);
+    await t.untilQuiet();
+    expect(t.library.stored.length).toBe(3);
+    expect(t.settings.held!.skipped).toEqual([]);
+  });
+
+  it("gives up after three sessions on a message the library cannot read", async () => {
     const t = setup();
     t.server.deliver(2);
-    t.library.scripted.set("<m1@example.com>", [{ said: "skipped", reason: "could not be stored: the server refused" }]);
     t.library.scripted.set(
       "<m2@example.com>",
       [1, 2, 3].map(() => ({ said: "skipped" as const, reason: "not an email" })),
     );
     const end = await t.session();
     expect(end.more).toBe(true);
-    expect([...t.settings.held!.skipped].sort((a, b) => a.key.localeCompare(b.key))).toEqual([
-      { key: skipKey(7, 1), reason: "not-stored", tries: 1 },
-      { key: skipKey(7, 2), reason: "not-stored", tries: 1 },
-    ]);
+    expect(t.settings.held!.skipped).toEqual([{ key: skipKey(7, 2), reason: "unreadable", tries: 1 }]);
     await t.untilQuiet();
     expect(t.library.stored.map((stored) => stored.key)).toEqual(["<m1@example.com>"]);
-    expect(t.settings.held!.skipped).toEqual([{ key: skipKey(7, 2), reason: "not-stored", tries: TRIES_MAX }]);
+    expect(t.settings.held!.skipped).toEqual([{ key: skipKey(7, 2), reason: "unreadable", tries: TRIES_MAX }]);
     expect(t.server.fetched().filter((uid) => uid === 2).length).toBe(TRIES_MAX);
+  });
+
+  it("counts a try when handing a message in fails outright, and does not go on for ever", async () => {
+    const t = setup();
+    t.server.deliver(2);
+    t.library.throws.add("<m2@example.com>");
+    await t.untilQuiet();
+    expect(t.settings.held!.skipped).toEqual([{ key: skipKey(7, 2), reason: "unreadable", tries: TRIES_MAX }]);
+    expect(t.server.fetched().filter((uid) => uid === 2).length).toBe(TRIES_MAX);
+    expect(t.library.stored.map((stored) => stored.key)).toEqual(["<m1@example.com>"]);
+  });
+
+  it("stops giving up when fifty messages are given up on already, and says so", async () => {
+    let mailbox = imapPreset("sam@example.com", "imap.example.com", 993, "sam", NOW);
+    for (let uid = 1001; uid <= 1050; uid++) {
+      mailbox = withSkipped(mailbox, skipKey(7, uid), "too-large", TRIES_MAX);
+    }
+    const t = setup(mailbox);
+    t.server.deliver(2);
+    t.server.mail.get(2)!.size = MESSAGE_MAX + 1;
+    const end = await t.session();
+    expect(end.state).toEqual({ kind: "refused", reason: "skipped-full" });
+    // None of the fifty was forgotten to make room, and the cursor did not
+    // pass the message: nothing is lost without a word.
+    expect(t.settings.held!.skipped.length).toBe(50);
+    expect(t.settings.held!.skipped.some((entry) => entry.key === skipKey(7, 2))).toBe(false);
+    expect(t.settings.held!.cursor.INBOX!.oldestUid).toBe(3);
+  });
+
+  it("keeps the lease while a message is in hand: on the minute tick, and before the message is handed in", async () => {
+    const t = setup();
+    t.server.deliver(1);
+    t.server.fail = (step) => {
+      if (step === "fetch") {
+        // A slow line: more than the lease's time for one message.
+        t.clock.now += 130_000;
+        t.ticker.fire();
+      }
+      return undefined;
+    };
+    const end = await t.session();
+    expect(end.state.kind).toBe("idle");
+    expect(t.lease.acquires).toBeGreaterThanOrEqual(2);
+    expect(t.library.stored.length).toBe(1);
+    // A tick after the session's end asks for nothing.
+    const acquires = t.lease.acquires;
+    t.ticker.fire();
+    expect(t.lease.acquires).toBe(acquires);
+    // Without a tick, the lease is asked for again before the message is handed in.
+    const quiet = setup();
+    quiet.server.deliver(1);
+    quiet.server.fail = (step) => {
+      quiet.clock.now += step === "fetch" ? 130_000 : 0;
+      return undefined;
+    };
+    await quiet.session();
+    expect(quiet.lease.acquires).toBe(2);
+    expect(quiet.library.stored.length).toBe(1);
+  });
+
+  it("does not store a message when the lease went to another device while it was fetched", async () => {
+    const t = setup();
+    t.server.deliver(2);
+    t.server.fail = (step, uid) => {
+      if (step === "fetch" && uid === 2) {
+        t.clock.now += 130_000;
+        t.lease.answer = () => ({ held: false, until: t.clock.now + 60_000 });
+      }
+      return undefined;
+    };
+    const end = await t.session();
+    expect(end.state).toMatchObject({ kind: "waiting", reason: "another-device" });
+    expect(end.more).toBe(true);
+    // The other device stores them: here the bytes are dropped, and nothing counts against them.
+    expect(t.library.stored).toEqual([]);
+    expect(t.settings.held!.skipped).toEqual([]);
+  });
+
+  it("asks for the lease again when the library took long to come in step, and lists nothing without it", async () => {
+    const t = setup();
+    t.server.deliver(2);
+    t.inStep.run = async () => {
+      t.clock.now += 130_000;
+    };
+    await t.session();
+    expect(t.lease.acquires).toBe(2);
+    expect(t.library.stored.length).toBe(2);
+    const taken = setup();
+    taken.server.deliver(2);
+    taken.inStep.run = async () => {
+      taken.clock.now += 130_000;
+      taken.lease.answer = () => ({ held: false, until: taken.clock.now + 60_000 });
+    };
+    expect((await taken.session()).state).toMatchObject({ kind: "waiting", reason: "another-device" });
+    expect(taken.server.calls).toEqual([]);
+    // The server cannot be asked and the lease's time is over: nothing is listed.
+    const unsure = setup();
+    unsure.server.deliver(2);
+    unsure.inStep.run = async () => {
+      unsure.clock.now += 130_000;
+      unsure.lease.answer = () => {
+        throw new Error("could not reach the server");
+      };
+    };
+    expect((await unsure.session()).state).toEqual({ kind: "waiting", reason: "offline" });
+    expect(unsure.server.calls).toEqual([]);
+  });
+
+  it("counts nothing against the messages in hand when the app locks or signs out in the middle", async () => {
+    const t = setup();
+    t.server.deliver(3);
+    // The keys go: the library takes nothing more, and the shell's connection is closed.
+    // Two messages are in hand when it happens: the fetch of one fails,
+    // and the library does not take the other.
+    t.server.fail = (step, uid) => {
+      if (step !== "fetch" || uid !== 2) {
+        return undefined;
+      }
+      t.activity.isLocked = true;
+      return new NativeMailError("closed", "the connection ended");
+    };
+    t.library.scripted.set("<m3@example.com>", [{ said: "unstored" }]);
+    const end = await t.session();
+    expect(end.state).toEqual({ kind: "waiting", reason: "locked" });
+    expect(t.library.stored).toEqual([]);
+    expect(t.settings.held!.skipped).toEqual([]);
+  });
+
+  it("ends the activity and lets go of the lease when the cursor cannot be saved", async () => {
+    const t = setup();
+    t.server.deliver(1);
+    t.settings.save = () => {
+      throw new Error("the settings could not be written");
+    };
+    const end = await t.session();
+    expect(end.state).toEqual({ kind: "waiting", reason: "offline" });
+    expect(t.activity.said.at(-1)).toMatch(/^finish/);
+    expect(t.lease.releases).toBe(1);
   });
 
   it("says why a mailbox cannot be read", async () => {
@@ -693,6 +867,22 @@ describe("mailScheduler", () => {
     t.clock.now = NOW + THROTTLE_WAIT_MS;
     await t.ticks(1);
     expect(t.run.count).toBe(2);
+  });
+
+  it("runs the session a person asked for, although the one in hand ended with a refusal", async () => {
+    const refused: SessionEnd = { state: { kind: "refused", reason: "login" }, more: false };
+    const t = scheduled([refused]);
+    let open!: () => void;
+    t.run.gate = new Promise<void>((resolve) => (open = resolve));
+    t.scheduler.trigger("changed");
+    // The person typed the password again while the old login was still being refused.
+    t.scheduler.trigger("manual");
+    await Promise.resolve();
+    t.run.gate = undefined;
+    open();
+    await t.scheduler.settled();
+    expect(t.run.count).toBe(2);
+    expect(t.run.told.at(-1)).toEqual(t.idle.state);
   });
 
   it("leaves a refused login alone until the person acts", async () => {

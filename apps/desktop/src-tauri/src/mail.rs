@@ -291,22 +291,60 @@ mod mac {
         }
     }
 
-    /// The open mailboxes, by id.
+    /// The open mailboxes by id, and how often each was closed.
     #[derive(Default)]
-    pub struct MailState(Mutex<HashMap<String, Arc<Open>>>);
+    struct Held {
+        open: HashMap<String, Arc<Open>>,
+        closes: HashMap<String, u64>,
+    }
+
+    #[derive(Default)]
+    pub struct MailState(Mutex<Held>);
 
     impl MailState {
-        fn entries(&self) -> MutexGuard<'_, HashMap<String, Arc<Open>>> {
+        fn held(&self) -> MutexGuard<'_, Held> {
             self.0
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
 
         fn get(&self, id: &str) -> Result<Arc<Open>, MailFailure> {
-            self.entries()
+            self.held()
+                .open
                 .get(id)
                 .cloned()
                 .ok_or_else(|| failure(&MailError::Closed))
+        }
+
+        /// What an open takes before it connects: how often the mailbox
+        /// was closed so far.
+        fn ticket(&self, id: &str) -> u64 {
+            self.held().closes.get(id).copied().unwrap_or(0)
+        }
+
+        /// Takes in a mailbox that was opened, in place of the one before
+        /// it. A mailbox that was closed while it was being opened is not
+        /// taken in: a sign-out that comes during the login wins, and no
+        /// connection outlives it.
+        fn admit(&self, id: &str, ticket: u64, open: Arc<Open>) -> Result<(), MailFailure> {
+            let mut held = self.held();
+            if held.closes.get(id).copied().unwrap_or(0) != ticket {
+                drop(held);
+                open.end();
+                return Err(failure(&MailError::Closed));
+            }
+            if let Some(old) = held.open.insert(id.to_string(), open) {
+                old.end();
+            }
+            Ok(())
+        }
+
+        fn close(&self, id: &str) {
+            let mut held = self.held();
+            *held.closes.entry(id.to_string()).or_default() += 1;
+            if let Some(open) = held.open.remove(id) {
+                open.end();
+            }
         }
     }
 
@@ -360,6 +398,9 @@ mod mac {
         kind: &str,
     ) -> Result<MailFolder, MailFailure> {
         let target = Target { host, port, user };
+        // Taken before the first step: a close that comes while the
+        // mailbox is still being opened is seen when it is taken in.
+        let ticket = state.ticket(id);
         let mut session = connected(id, &target).await?;
         // Gmail holds every message in one folder, found by its flag. Any
         // other server is read from the inbox.
@@ -383,9 +424,7 @@ mod mac {
             stop_watch: Notify::new(),
             stop_tick: Notify::new(),
         });
-        if let Some(old) = state.entries().insert(id.to_string(), open) {
-            old.end();
-        }
+        state.admit(id, ticket, open)?;
         Ok(folder.into())
     }
 
@@ -516,9 +555,7 @@ mod mac {
     }
 
     pub fn close(state: &MailState, id: &str) {
-        if let Some(open) = state.entries().remove(id) {
-            open.end();
-        }
+        state.close(id);
     }
 
     #[cfg(test)]
@@ -628,6 +665,58 @@ mod mac {
         #[test]
         fn the_entry_in_the_keychain_is_named_by_the_mailbox_id() {
             assert_eq!(account("00112233445566aa"), "mail-00112233445566aa");
+        }
+
+        /// A mailbox as it is taken in, without a connection.
+        fn opened() -> Arc<Open> {
+            Arc::new(Open {
+                target: Target {
+                    host: "imap.example.com".into(),
+                    port: 993,
+                    user: "sam".into(),
+                },
+                fetch: tokio::sync::Mutex::new(None),
+                stopped: AtomicBool::new(false),
+                watching: AtomicBool::new(false),
+                stop_watch: Notify::new(),
+                stop_tick: Notify::new(),
+            })
+        }
+
+        #[test]
+        fn a_close_that_comes_while_a_mailbox_is_being_opened_wins() {
+            const ID: &str = "00112233445566aa";
+            let state = MailState::default();
+            // The login is under way when the sign-out closes the mailbox.
+            let ticket = state.ticket(ID);
+            close(&state, ID);
+            let late = opened();
+            assert_eq!(
+                state.admit(ID, ticket, late.clone()).unwrap_err().code,
+                "closed"
+            );
+            assert!(state.get(ID).is_err());
+            // What was opened is ended: its watch and its tick start nothing.
+            assert!(late.stopped());
+            // An open after the close is taken in.
+            let ticket = state.ticket(ID);
+            assert!(state.admit(ID, ticket, opened()).is_ok());
+            assert!(state.get(ID).is_ok());
+            // Closing one mailbox does not hold back another.
+            let other = state.ticket("ffeeddccbbaa9988");
+            close(&state, ID);
+            assert!(state.admit("ffeeddccbbaa9988", other, opened()).is_ok());
+        }
+
+        #[test]
+        fn opening_again_ends_the_mailbox_that_was_open() {
+            const ID: &str = "00112233445566aa";
+            let state = MailState::default();
+            let first = opened();
+            state.admit(ID, state.ticket(ID), first.clone()).unwrap();
+            state.admit(ID, state.ticket(ID), opened()).unwrap();
+            assert!(first.stopped());
+            assert!(!state.get(ID).unwrap().stopped());
         }
     }
 }

@@ -24,6 +24,9 @@ import {
 import type { MailIngest } from "./importer";
 import { connectMail, disconnectMail, leaseName, loadMail, mailboxOf, saveProgress, type Mailbox } from "./mailbox";
 
+/** How long a sign-out waits for the session in hand to end. */
+const END_WAIT_MS = 5_000;
+
 export interface WirePorts {
   shell: MailShell & MailNative;
   /** Whether this app can read a mailbox (the Mac app). */
@@ -89,6 +92,8 @@ export function wireMail(ports: WirePorts): MailWiring {
   let known: string | undefined;
 
   const transport = shellTransport({ shell, mailbox: held, now: ports.now });
+  /** What hears the minute tick: the session that runs, to keep its lease. */
+  const ticking = new Set<() => void>();
 
   const session = async (signal: AbortSignal): Promise<SessionEnd> => {
     const account = ports.account();
@@ -115,6 +120,10 @@ export function wireMail(ports: WirePorts): MailWiring {
       activity: ports.activity,
       now: ports.now,
       signal,
+      onTick(run) {
+        ticking.add(run);
+        return () => void ticking.delete(run);
+      },
     });
   };
 
@@ -175,6 +184,7 @@ export function wireMail(ports: WirePorts): MailWiring {
     },
     tick(mailboxId) {
       if (mailboxId === held()?.id) {
+        ticking.forEach((run) => run());
         scheduler.tick();
       }
     },
@@ -223,6 +233,9 @@ export function wireMail(ports: WirePorts): MailWiring {
       } else {
         scheduler.stop();
       }
+      // The session in hand ends by itself now: it hands nothing more in.
+      // It is waited for, but not for long: a sign-out does not hang on it.
+      await Promise.race([scheduler.settled(), new Promise<void>((resolve) => setTimeout(resolve, END_WAIT_MS))]);
     },
     settled: () => scheduler.settled(),
   };

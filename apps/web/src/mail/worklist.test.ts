@@ -55,6 +55,20 @@ describe("planSession", () => {
     expect(work.map((message) => message.uid)).toEqual([102, 103]);
   });
 
+  it("fetches a held email again while a file of it is still owed", () => {
+    // The email is stored and an attachment of it is not: the failed try
+    // that is noted for it says so, and handing the message in again
+    // finishes it. Without the note, a held message is left alone.
+    const held = () => true;
+    const owed: Skipped[] = [{ key: skipKey(VALIDITY, 101), reason: "partial", tries: 1 }];
+    expect(planSession([listed(101), listed(102)], [], held, owed, VALIDITY).map((message) => message.uid)).toEqual([
+      101,
+    ]);
+    // Given up on, it is left alone like any other.
+    const gaveUp: Skipped[] = [{ key: skipKey(VALIDITY, 101), reason: "partial", tries: TRIES_MAX }];
+    expect(planSession([listed(101)], [], held, gaveUp, VALIDITY)).toEqual([]);
+  });
+
   it("never plans more than one session's worth", () => {
     const many = Array.from({ length: SESSION_MAX + 40 }, (_, index) => listed(1000 + index));
     const work = planSession(many, [listed(99)], holdsNone, [], VALIDITY);

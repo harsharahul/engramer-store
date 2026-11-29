@@ -70,9 +70,12 @@ export interface ImportTarget {
  * What happened to a message handed to the ingest path. `partial`: the
  * email is stored, and a file of it is not (an attachment that failed, or
  * the email's list of them); handing the message in again finishes it.
- * `skipped`: nothing of it is stored. Both are named in the report.
+ * `unstored`: the library did not take the email (the upload failed), which
+ * says nothing against the message. `skipped`: the message cannot be used
+ * (too large, not an email, not readable). All three are named in the
+ * report.
  */
-export type Ingested = "stored" | "present" | "partial" | "skipped";
+export type Ingested = "stored" | "present" | "partial" | "unstored" | "skipped";
 
 /** The one path that stores a message, for an import and for a fetch alike. */
 export interface MailIngest {
@@ -305,7 +308,7 @@ export function mailIngest(target: ImportTarget, folderPath: string[], progress:
     } catch (error) {
       keys.delete(built.dedupeKey);
       report.skipped.push({ name: label, reason: `could not be stored: ${shortReason(error)}` });
-      return "skipped";
+      return "unstored";
     }
     report.imported++;
 

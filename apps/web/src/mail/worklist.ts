@@ -15,12 +15,12 @@
 
 import type { MailFolder, MailListed } from "../native";
 import { dedupeKeyOfHeader } from "./importer";
-import { skipKey, type Cursor, type Skipped } from "./mailbox";
+import { MAIL_TRIES_MAX, skipKey, type Cursor, type Skipped } from "./mailbox";
 
 /** The most messages one session fetches. A longer backlog takes further sessions. */
 export const SESSION_MAX = 500;
 /** After this many failed tries a message is given up on, and shown as skipped. */
-export const TRIES_MAX = 3;
+export const TRIES_MAX = MAIL_TRIES_MAX;
 
 /**
  * The cursor a session goes on from. A folder nothing is known of starts
@@ -40,6 +40,12 @@ export function givenUp(skipped: Skipped[], uidValidity: number, uid: number): b
   return skipped.some((entry) => entry.key === key && entry.tries >= TRIES_MAX);
 }
 
+/** Whether a failed try is noted for a message that will be tried again. */
+export function owed(skipped: Skipped[], uidValidity: number, uid: number): boolean {
+  const key = skipKey(uidValidity, uid);
+  return skipped.some((entry) => entry.key === key && entry.tries < TRIES_MAX);
+}
+
 /** Whether the library holds a listed message, as far as its Message-ID can say. */
 export function heldAlready(message: MailListed, holds: (key: string) => boolean): boolean {
   // A message without a Message-ID is known only by its content, which a
@@ -52,7 +58,9 @@ export function heldAlready(message: MailListed, holds: (key: string) => boolean
  * What one session will fetch, fixed at its start: new mail first, then
  * history newest first, each in the order it was listed; never a message
  * the library holds, never one that was given up on, and at most
- * `SESSION_MAX`.
+ * `SESSION_MAX`. A held message with a failed try noted is the exception:
+ * its email is stored and a file of it is still owed, and handing the
+ * message in again finishes it.
  */
 export function planSession(
   listedNew: MailListed[],
@@ -62,7 +70,11 @@ export function planSession(
   uidValidity: number,
 ): MailListed[] {
   return [...listedNew, ...listedOlder]
-    .filter((message) => !heldAlready(message, holds) && !givenUp(skipped, uidValidity, message.uid))
+    .filter(
+      (message) =>
+        !givenUp(skipped, uidValidity, message.uid) &&
+        (!heldAlready(message, holds) || owed(skipped, uidValidity, message.uid)),
+    )
     .slice(0, SESSION_MAX);
 }
 

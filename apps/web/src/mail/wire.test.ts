@@ -83,6 +83,8 @@ function rig() {
     told: [] as MailState[],
     leases: [] as string[],
     inStep: 0,
+    /** Holds a session at the point where the library comes in step. */
+    gate: undefined as Promise<void> | undefined,
     locked: false,
     available: true,
   };
@@ -92,6 +94,7 @@ function rig() {
     account: () => state.account,
     async inStep() {
       state.inStep++;
+      await state.gate;
     },
     ingest: (folderPath) => library.make(folderPath),
     serial: (run) => run(),
@@ -270,6 +273,37 @@ describe("wireMail", () => {
     await t.wiring.settled();
     expect(sessions()).toBe(before + 1);
     expect(t.library.keys.size).toBe(1);
+  });
+
+  it("keeps the lease on each minute tick while a session runs, and waits for that session at a sign-out", async () => {
+    const t = rig();
+    const mailbox = draft();
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    const acquires = () => t.state.leases.filter((line) => line.startsWith("acquire")).length;
+    let open!: () => void;
+    t.state.gate = new Promise<void>((resolve) => (open = resolve));
+    t.deliver(1);
+    t.wiring.changed(mailbox.id);
+    await Promise.resolve();
+    const before = acquires();
+    t.wiring.tick(mailbox.id);
+    expect(acquires()).toBe(before + 1);
+    // A tick for another mailbox is not this session's.
+    t.wiring.tick("ffffffffffffffff");
+    expect(acquires()).toBe(before + 1);
+    let ended = false;
+    const ending = t.wiring.end().then(() => {
+      ended = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(ended).toBe(false);
+    t.state.gate = undefined;
+    open();
+    await ending;
+    expect(ended).toBe(true);
+    // The session that was in hand stored nothing after the sign-out began.
+    expect(t.library.keys.size).toBe(0);
   });
 
   it("does not fetch on a device that cannot read mail, and says so", async () => {

@@ -20,8 +20,16 @@
 
 import { NativeMailError, type MailFolder, type MailListed } from "../native";
 import { MAIL_IN_FLIGHT, MESSAGE_MAX, type MailIngest, type MessageOrigin } from "./importer";
-import { OldServer } from "./lease";
-import { skipKey, withCursor, withoutSkipped, withSkipped, type Cursor, type Mailbox } from "./mailbox";
+import { LEASE_MS, OldServer } from "./lease";
+import {
+  MAIL_SKIPPED_MAX,
+  skipKey,
+  withCursor,
+  withoutSkipped,
+  withSkipped,
+  type Cursor,
+  type Mailbox,
+} from "./mailbox";
 import { cursorFor, givenUp, heldAlready, nextCursor, planSession, SESSION_MAX, TRIES_MAX } from "./worklist";
 
 /** The bytes one fetch asks for; the shell hands over no more at once. */
@@ -47,7 +55,9 @@ export type MailRefusal =
   | "unreachable"
   | "no-folder"
   | "old-server"
-  | "unavailable";
+  | "unavailable"
+  /** As many messages are given up on as the list of them holds: the person looks at them first. */
+  | "skipped-full";
 
 /** What the fetch of the account's mailbox is doing. */
 export type MailState =
@@ -110,6 +120,63 @@ export interface SessionDeps {
   now: () => number;
   /** Stop: the session ends after the messages in hand. */
   signal: AbortSignal;
+  /**
+   * Hears the minute tick for as long as the session runs; answers how to
+   * stop hearing it. The session asks for its lease again on each tick, so
+   * that a slow message does not let the lease run out.
+   */
+  onTick?: (run: () => void) => () => void;
+}
+
+/**
+ * A session's hold on the mailbox's lease. The lease has a time, and the
+ * session asks for it again before that is over: on the minute tick, and
+ * at each of its own steps when the lease is old. A session acts (lists,
+ * hands a message in) only while it is sure that it still holds the lease.
+ */
+interface Hold {
+  /** Asks for the lease again. */
+  renew(): Promise<void>;
+  /** Whether this device still holds the lease; asks again first when it is old. */
+  sure(): Promise<boolean>;
+  /** Why the session cannot go on, where it is not sure. */
+  state(): MailState;
+}
+
+function holdOn(lease: LeasePort, now: () => number): Hold {
+  let at = now();
+  let takenUntil: number | undefined;
+  let asking: Promise<void> | undefined;
+  const renew = (): Promise<void> => {
+    asking ??= (async () => {
+      try {
+        const lent = await lease.acquire();
+        if (lent.held) {
+          at = now();
+        } else {
+          takenUntil = lent.until;
+        }
+      } catch {
+        // The server could not be asked. The lease runs on to its time.
+      } finally {
+        asking = undefined;
+      }
+    })();
+    return asking;
+  };
+  return {
+    renew,
+    async sure() {
+      if (takenUntil === undefined && now() - at >= LEASE_RENEW_MS) {
+        await renew();
+      }
+      return takenUntil === undefined && now() - at < LEASE_MS;
+    },
+    state: () =>
+      takenUntil === undefined
+        ? { kind: "waiting", reason: "offline" }
+        : { kind: "waiting", reason: "another-device", until: takenUntil },
+  };
 }
 
 /** What an error of the shell says about the mailbox. */
@@ -196,8 +263,8 @@ function lineOf(kept: number, gaveUp: number): string | undefined {
   return gaveUp > 0 ? `${emails(gaveUp)} could not be fetched` : undefined;
 }
 
-async function underLease(deps: SessionDeps): Promise<SessionEnd> {
-  const { transport, settings, lease, activity, now, signal } = deps;
+async function underLease(deps: SessionDeps, hold: Hold): Promise<SessionEnd> {
+  const { transport, settings, activity, now, signal } = deps;
   const asked = settings.mailbox();
   if (!asked) {
     return { state: { kind: "off" }, more: false };
@@ -207,6 +274,10 @@ async function underLease(deps: SessionDeps): Promise<SessionEnd> {
   const mailbox = settings.mailbox();
   if (!mailbox || mailbox.id !== asked.id) {
     return { state: { kind: "off" }, more: false };
+  }
+  // Coming in step can take long: nothing is listed without the lease.
+  if (!(await hold.sure())) {
+    return { state: hold.state(), more: false };
   }
   const folder = await transport.open();
   const start = cursorFor(mailbox.cursor[folder.name], folder);
@@ -258,28 +329,58 @@ async function underLease(deps: SessionDeps): Promise<SessionEnd> {
     }
   };
 
-  /** Notes a failed try; answers whether the message is given up on now. */
-  const failed = (message: MailListed, reason: string, atLeast = 0): boolean => {
-    const key = skipKey(folder.uidValidity, message.uid);
-    const count = Math.max((tries.get(key) ?? 0) + 1, atLeast);
-    tries.set(key, count);
-    notes.push((held) => withSkipped(held, key, reason, atLeast));
-    return count >= TRIES_MAX;
+  let early: MailState | undefined;
+  /**
+   * Whether the session was ended from outside: the app locked or signed
+   * out (its keys are gone and the shell's connection is closed), or the
+   * person said stop. What fails after that says nothing against a message.
+   */
+  const ended = (): boolean => {
+    if (activity.locked()) {
+      early ??= { kind: "waiting", reason: "locked" };
+      return true;
+    }
+    return signal.aborted;
   };
 
-  let early: MailState | undefined;
+  /**
+   * Notes a failed try, and answers what became of the message: given up
+   * on, or to be tried again. A list that is full of given-up messages
+   * takes no further one: the message stays to be fetched, and the session
+   * says that the person has to look at the list first. No message is
+   * dropped from the list to make room, and none is passed over unnamed.
+   */
+  const failed = (message: MailListed, reason: string, atLeast = 0): "given-up" | "again" => {
+    const key = skipKey(folder.uidValidity, message.uid);
+    const count = Math.max((tries.get(key) ?? 0) + 1, atLeast);
+    if (count < TRIES_MAX) {
+      tries.set(key, count);
+      notes.push((held) => withSkipped(held, key, reason, atLeast));
+      return "again";
+    }
+    const givenUpOn = [...tries].filter(([other, counted]) => other !== key && counted >= TRIES_MAX).length;
+    if (givenUpOn >= MAIL_SKIPPED_MAX) {
+      early = { kind: "refused", reason: "skipped-full" };
+      return "again";
+    }
+    tries.set(key, count);
+    notes.push((held) => withSkipped(held, key, reason, atLeast));
+    return "given-up";
+  };
+
   const fetchAndStore = async (message: MailListed): Promise<"settled" | "given-up" | "again"> => {
     if (message.size > MESSAGE_MAX) {
-      failed(message, "too-large", TRIES_MAX);
-      return "given-up";
+      return failed(message, "too-large", TRIES_MAX);
     }
     let raw: Uint8Array;
     try {
       raw = await fetchWhole(transport, message);
     } catch (caught) {
+      if (ended()) {
+        return "again";
+      }
       if (caught instanceof TooLarge) {
-        failed(message, "too-large", TRIES_MAX);
-        return "given-up";
+        return failed(message, "too-large", TRIES_MAX);
       }
       const code = caught instanceof NativeMailError ? caught.code : "protocol";
       if (code === "no-message") {
@@ -300,7 +401,17 @@ async function underLease(deps: SessionDeps): Promise<SessionEnd> {
       }
       // Counted also where the connection ended: a message that ends it
       // every time must not hold up the mail behind it for ever.
-      return failed(message, code) ? "given-up" : "again";
+      return failed(message, code);
+    }
+    // The bytes are in hand. They are handed in only while this device
+    // has the keys and still holds the lease: another device that took
+    // the lease fetches the message itself.
+    if (ended()) {
+      return "again";
+    }
+    if (!(await hold.sure())) {
+      early ??= hold.state();
+      return "again";
     }
     const origin: MessageOrigin = {
       kind: "imap",
@@ -311,18 +422,33 @@ async function underLease(deps: SessionDeps): Promise<SessionEnd> {
       ...(message.gmMsgId ? { gmMsgId: message.gmMsgId } : {}),
     };
     const name = `message-${message.uid}.eml`;
-    let said = await ingest.ingest(raw, origin, name);
-    // The email is stored and a file of it is not: the bytes in hand are
-    // handed in again, which finishes it.
-    for (let again = 1; said === "partial" && again < TRIES_MAX; again++) {
+    let said: Awaited<ReturnType<MailIngest["ingest"]>>;
+    try {
       said = await ingest.ingest(raw, origin, name);
+      // The email is stored and a file of it is not: the bytes in hand
+      // are handed in again, which finishes it.
+      for (let again = 1; said === "partial" && again < TRIES_MAX; again++) {
+        said = await ingest.ingest(raw, origin, name);
+      }
+    } catch {
+      // The message could not even be taken apart. Counted, so that the
+      // same message is not fetched in every session for ever.
+      return ended() ? "again" : failed(message, "unreadable");
     }
-    if (said === "partial") {
-      failed(message, "partial", TRIES_MAX);
-      return "given-up";
+    if (said === "unstored" || said === "partial") {
+      if (ended()) {
+        return "again";
+      }
+      // The library did not take the email, or a file of it: trouble with
+      // the storage, which the session waits out.
+      early ??= { kind: "waiting", reason: "offline" };
+      // A file that is still owed is tried in three sessions: the email is
+      // held, and the note is what has the message fetched again. An email
+      // that was not taken at all has nothing counted against it.
+      return said === "partial" ? failed(message, "partial") : "again";
     }
     if (said === "skipped") {
-      return failed(message, "not-stored") ? "given-up" : "again";
+      return failed(message, "unreadable");
     }
     const key = skipKey(folder.uidValidity, message.uid);
     if (tries.delete(key)) {
@@ -335,68 +461,60 @@ async function underLease(deps: SessionDeps): Promise<SessionEnd> {
   let done = 0;
   let unsaved = 0;
   let gaveUp = 0;
+  /** One message, to whatever end. It never rejects. */
   const one = async (message: MailListed): Promise<void> => {
-    let outcome: "settled" | "given-up" | "again";
     try {
-      outcome = await fetchAndStore(message);
+      const outcome = await fetchAndStore(message);
+      if (outcome === "again") {
+        return;
+      }
+      settled.add(message.uid);
+      gaveUp += outcome === "given-up" ? 1 : 0;
+      done++;
+      unsaved++;
+      activity.update(done);
+      if (unsaved >= SAVE_EVERY && !gone) {
+        unsaved = 0;
+        save();
+      }
     } catch {
-      outcome = "again";
-    }
-    if (outcome === "again") {
-      return;
-    }
-    settled.add(message.uid);
-    gaveUp += outcome === "given-up" ? 1 : 0;
-    done++;
-    unsaved++;
-    activity.update(done);
-    if (unsaved >= SAVE_EVERY && !gone) {
-      unsaved = 0;
-      save();
+      // The cursor could not be saved, or the activity not told: the
+      // session ends, and what is not saved is listed again.
+      early ??= { kind: "waiting", reason: "offline" };
     }
   };
 
-  if (work.length > 0) {
+  const begun = work.length > 0;
+  if (begun) {
     activity.begin(work.length);
   }
-  let leasedAt = now();
-  const inFlight = new Set<Promise<void>>();
-  for (const message of work) {
-    while (inFlight.size >= MAIL_IN_FLIGHT) {
-      await Promise.race(inFlight);
-    }
-    if (early || gone || signal.aborted) {
-      break;
-    }
-    if (activity.locked()) {
-      early = { kind: "waiting", reason: "locked" };
-      break;
-    }
-    if (now() - leasedAt >= LEASE_RENEW_MS) {
-      try {
-        const lent = await lease.acquire();
-        if (!lent.held) {
-          early = { kind: "waiting", reason: "another-device", until: lent.until };
-          break;
-        }
-        leasedAt = now();
-      } catch {
-        early = { kind: "waiting", reason: "offline" };
+  try {
+    const inFlight = new Set<Promise<void>>();
+    for (const message of work) {
+      while (inFlight.size >= MAIL_IN_FLIGHT) {
+        await Promise.race(inFlight);
+      }
+      if (early || gone || ended()) {
         break;
       }
+      if (!(await hold.sure())) {
+        early = hold.state();
+        break;
+      }
+      const task: Promise<void> = one(message).finally(() => inFlight.delete(task));
+      inFlight.add(task);
     }
-    const task: Promise<void> = one(message).finally(() => inFlight.delete(task));
-    inFlight.add(task);
-  }
-  await Promise.all(inFlight);
-
-  if (!gone) {
-    save();
+    await Promise.all(inFlight);
+    if (!gone) {
+      save();
+    }
+  } finally {
+    // Also when the last save fails: the activity ends with the session.
+    if (begun) {
+      activity.finish(lineOf(ingest.report.imported - keptBefore, gaveUp));
+    }
   }
   const kept = ingest.report.imported - keptBefore;
-  if (work.length > 0) {
-    activity.finish(lineOf(kept, gaveUp));
-  }
   if (gone) {
     return { state: { kind: "off" }, more: false };
   }
@@ -432,11 +550,14 @@ export async function runMailSession(deps: SessionDeps): Promise<SessionEnd> {
   if (!lent.held) {
     return { state: { kind: "waiting", reason: "another-device", until: lent.until }, more: false };
   }
+  const hold = holdOn(lease, now);
+  const unheard = deps.onTick?.(() => void hold.renew());
   try {
-    return await underLease(deps);
+    return await underLease(deps, hold);
   } catch (caught) {
     return { state: stateOf(caught, now()), more: false };
   } finally {
+    unheard?.();
     await lease.release();
   }
 }
@@ -464,7 +585,14 @@ export interface MailScheduler {
 }
 
 /** Refusals that only the person can lift: no session is tried by itself while one holds. */
-const NEEDS_PERSON: readonly MailRefusal[] = ["login", "app-password", "no-secret", "old-server", "unavailable"];
+const NEEDS_PERSON: readonly MailRefusal[] = [
+  "login",
+  "app-password",
+  "no-secret",
+  "old-server",
+  "unavailable",
+  "skipped-full",
+];
 
 /**
  * Decides when a session runs. By itself it runs one only for a cause: a
@@ -476,6 +604,8 @@ export function mailScheduler(ports: SchedulerPorts): MailScheduler {
   let controller: AbortController | undefined;
   /** A session was asked for while one ran. */
   let again = false;
+  /** It was the person who asked: a refusal of the session in hand does not hold that one back. */
+  let againByPerson = false;
   /** Ticks since the last session began. */
   let ticks = 0;
   /** Ticks until a session is tried again, after a loss or with a backlog. */
@@ -509,6 +639,7 @@ export function mailScheduler(ports: SchedulerPorts): MailScheduler {
     ticks = 0;
     retryIn = undefined;
     again = false;
+    againByPerson = false;
     const mine = new AbortController();
     controller = mine;
     const run = async () => {
@@ -524,7 +655,7 @@ export function mailScheduler(ports: SchedulerPorts): MailScheduler {
     running = run().finally(() => {
       running = undefined;
       controller = undefined;
-      if (again && !mine.signal.aborted && allowed(false)) {
+      if (again && !mine.signal.aborted && allowed(againByPerson)) {
         start();
       }
     });
@@ -538,6 +669,7 @@ export function mailScheduler(ports: SchedulerPorts): MailScheduler {
       }
       if (running) {
         again = true;
+        againByPerson ||= byThePerson;
         return;
       }
       start();
@@ -560,6 +692,7 @@ export function mailScheduler(ports: SchedulerPorts): MailScheduler {
     },
     stop() {
       again = false;
+      againByPerson = false;
       controller?.abort();
     },
     async settled() {
