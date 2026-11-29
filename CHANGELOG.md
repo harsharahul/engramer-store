@@ -14,10 +14,13 @@ All notable changes to Engram Store are documented here, following
   message is stored like an imported one, so its bookings, bills and
   invites reach the Timeline and search. The mailbox is only read: nothing
   in it is marked, moved or deleted.
-- **The mail password stays on the Mac.** It is kept in the Keychain
-  together with the mail server it was typed for and is sent to no other
-  server. The vault's server never sees it or the mail. Signing out and
-  disconnecting delete it.
+- **The mail password is typed once, for all your Macs.** It is sealed on
+  the Mac with the account's key, together with the mail server it was
+  typed for, and the account keeps it beside its settings. The vault's
+  server cannot read it and never sees the mail; the password is sent to
+  no other mail server. Signing in again, or a second Mac, fetches without
+  asking for it. Disconnecting deletes it from the account and from every
+  device.
 - **A fetch you can see and stop.** The bell shows the count and Stop.
   Profile says in one sentence what the fetch is doing, with Fetch mail
   now and Disconnect, and counts the messages that could not be fetched by

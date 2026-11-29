@@ -24,7 +24,7 @@ import { nativeMailAvailable } from "../native";
 import { useStore } from "../store";
 import { Button } from "./ui/button";
 
-type Said = { ok: true } | { ok: false; state: MailState; record?: boolean };
+type Said = { ok: true } | { ok: false; state: MailState; record?: boolean; account?: boolean };
 
 const PROVIDERS: { kind: MailboxKind; name: string }[] = [
   { kind: "gmail", name: "Gmail" },
@@ -175,7 +175,8 @@ function ConnectForm(props: { connect: (draft: Mailbox, secret: string) => Promi
         </div>
       )}
       <div className="profile-row-sub">
-        The password is kept in this Mac's Keychain. The vault's server never sees it, and never sees your mail.
+        The password is sealed with your account's key and kept with the account, so your other Macs fetch mail
+        without asking for it. The vault's server cannot read it, and never sees your mail.
         {kind !== "imap" && " An app password opens the whole mailbox; you can revoke it at any time where you made it."}
       </div>
       {refusal && <div className="error-text">{refusal}</div>}
@@ -296,7 +297,10 @@ function Connected(props: { mailbox: Mailbox; state: MailState; canFetch: boolea
       <div className="profile-row">
         <div className="profile-row-main">
           <b>Disconnect</b>
-          <div className="profile-row-sub">Mail is no longer fetched. The mail already kept stays.</div>
+          <div className="profile-row-sub">
+            Mail is no longer fetched. Disconnecting keeps the mail already stored, and removes the password from the
+            account and from every device.
+          </div>
         </div>
         <div className="profile-head-actions">
           {armed ? (

@@ -7,8 +7,9 @@
  * rides the account's sealed settings, so every device knows which mailbox
  * is connected and a fetching device resumes where the last one stopped.
  *
- * It holds no password. The password stays in the keychain of the device
- * it was typed on, under the mailbox's id; a device without it asks.
+ * It holds no password. The account keeps the password as an item of its
+ * own, sealed with the account's key (secret.ts); a device's keychain holds
+ * a copy under the mailbox's id.
  *
  * Two devices may each hold a word on the mailbox. They merge the same
  * way on every device, in either order:
@@ -24,6 +25,7 @@
  */
 
 import { settingChanged } from "../settingsbus";
+import { clearCached } from "./secret";
 
 export type MailboxKind = "gmail" | "icloud" | "imap";
 
@@ -413,11 +415,16 @@ export function applyMail(account: string, remote: unknown): boolean {
   return text !== JSON.stringify(theirs);
 }
 
-/** Drops the device's copy at sign-out: an address is a fragment of the account. The account's settings keep theirs. */
+/**
+ * Drops the device's copy at sign-out: an address is a fragment of the
+ * account. The note of which password the keychain held goes with it. The
+ * account's settings and its password keep theirs.
+ */
 export function clearMail(account: string): void {
   try {
     localStorage.removeItem(storageKey(account));
   } catch {
     // Best-effort, as above.
   }
+  clearCached(account);
 }

@@ -19,6 +19,7 @@ import {
 import { buildApp } from "../src/app.js";
 import { claimGeneration, mintGeneration } from "../src/db.js";
 import { acquireLease } from "../src/routes/leases.js";
+import { putSecret } from "../src/routes/secrets.js";
 import { totpAt } from "../src/totp.js";
 
 /**
@@ -448,6 +449,24 @@ describe.skipIf(!adminUrl)("postgres metadata backend", () => {
     // Past its time another device takes it, and the first one is refused.
     expect((await acquireLease(app.db, uid, "mail-pg-race-01", "late", 60_000, now + 60_001)).held).toBe(true);
     expect((await acquireLease(app.db, uid, "mail-pg-race-01", "device-0", 60_000, now + 60_002)).held).toBe(false);
+  });
+
+  it("stamps a secret as a number that moves forward", async () => {
+    // PostgreSQL hands a BIGINT back as text; the stamp leaves as a number.
+    const now = Date.now();
+    const owner = await app.db.get<{ id: number }>(
+      "INSERT INTO users (email, login_key_digest, key_attributes, created_at) VALUES (?, ?, ?, ?) RETURNING id",
+      "secret-stamp@example.com",
+      "digest",
+      "{}",
+      now,
+    );
+    const uid = Number(owner!.id);
+    const first = await putSecret(app.db, uid, "mail-pg-stamp-01", "one", now);
+    const second = await putSecret(app.db, uid, "mail-pg-stamp-01", "two", now);
+    expect(first).toEqual({ updatedAt: now });
+    expect(second).toEqual({ updatedAt: now + 1 });
+    expect(typeof (second as { updatedAt: unknown }).updatedAt).toBe("number");
   });
 
   it("lets only one of two overlapping commits claim a file's generation", async () => {

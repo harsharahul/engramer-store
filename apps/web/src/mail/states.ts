@@ -49,7 +49,7 @@ export function stateSentence(state: MailState, time: (ms: number) => string = c
         case "app-password":
           return "Gmail refused this password. Use an app password, not the password of the Google account.";
         case "no-secret":
-          return "This Mac does not keep the password for this mailbox. Type it to fetch mail here.";
+          return "The account holds no password for this mailbox. Type it once, and your Macs fetch with it.";
         case "tls":
           return "This server's certificate could not be checked. No mail is fetched over a connection that is not safe.";
         case "unreachable":
@@ -121,10 +121,13 @@ export function skippedSentence(skipped: Skipped[]): string | undefined {
  * that could not be saved. Nothing is tried again by itself then, so the
  * sentence says what the person can do, and promises no retry.
  */
-export function connectSentence(said: { state: MailState; record?: boolean }): string {
+export function connectSentence(said: { state: MailState; record?: boolean; account?: boolean }): string {
   const { state } = said;
   if (said.record) {
     return "The mailbox could not be kept in the account's settings. Update the app on this Mac, then try again.";
+  }
+  if (said.account && state.kind === "waiting") {
+    return "The vault's server could not be reached. Try again.";
   }
   if (state.kind === "refused") {
     switch (state.reason) {

@@ -148,6 +148,11 @@ describe("ProfileMail", () => {
     expect(button("Connect")!.disabled).toBe(true);
     type("mail-password", SECRET);
     expect(button("Connect")!.disabled).toBe(false);
+    // Where the password is kept, said before it is typed.
+    expect(container.textContent).toContain(
+      "The password is sealed with your account's key and kept with the account, so your other Macs fetch mail without asking for it. The vault's server cannot read it, and never sees your mail.",
+    );
+    expect(container.textContent).not.toContain("Keychain");
   });
 
   it("says why a mailbox could not be connected", async () => {
@@ -195,7 +200,9 @@ describe("ProfileMail", () => {
     connected();
     app.mailLive = { kind: "idle", lastChecked: NOW, kept: 0 };
     await show();
-    expect(container.textContent).toContain("The mail already kept stays.");
+    expect(container.textContent).toContain(
+      "Disconnecting keeps the mail already stored, and removes the password from the account and from every device.",
+    );
     await press("Disconnect");
     expect(app.disconnectMailbox).not.toHaveBeenCalled();
     expect(button("Cancel")).toBeDefined();
@@ -210,7 +217,7 @@ describe("ProfileMail", () => {
     connected();
     app.mailLive = { kind: "refused", reason: "no-secret" };
     await show();
-    expect(container.textContent).toContain("This Mac does not keep the password for this mailbox.");
+    expect(container.textContent).toContain("The account holds no password for this mailbox.");
     type("mail-password", "an app password");
     await press("Save password");
     expect(app.retypeMailPassword).toHaveBeenCalledWith("an app password");

@@ -15,6 +15,7 @@ pub mod extract;
 pub mod headers;
 pub mod leases;
 pub mod packs;
+pub mod secrets;
 pub mod server;
 pub mod sessions;
 pub mod settings;

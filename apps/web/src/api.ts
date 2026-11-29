@@ -177,6 +177,11 @@ interface ApiInit extends RequestInit {
   quiet?: boolean;
 }
 
+/** A request that is given up on after `ms`, where a time is given. */
+function timed(ms: number | undefined): RequestInit {
+  return ms ? { signal: AbortSignal.timeout(ms) } : {};
+}
+
 async function request<T>(path: string, init: ApiInit = {}): Promise<T> {
   const { quiet, ...fetchInit } = init;
   const headers = new Headers(fetchInit.headers);
@@ -248,6 +253,28 @@ export const api = {
     request<void>(`/api/leases/${encodeURIComponent(name)}/release`, {
       method: "POST",
       body: JSON.stringify({ device }),
+    }),
+
+  // Small items the account keeps apart from its settings, sealed on the
+  // client (a mailbox's password). The server stores and stamps them, and
+  // can read nothing. What comes back is checked by the caller.
+  listSecrets: (timeoutMs?: number) =>
+    request<{ items?: { name?: unknown; updatedAt?: unknown }[] }>("/api/secrets", timed(timeoutMs)),
+
+  getSecret: (name: string, timeoutMs?: number) =>
+    request<{ blob?: unknown; updatedAt?: unknown }>(`/api/secrets/${encodeURIComponent(name)}`, timed(timeoutMs)),
+
+  putSecret: (name: string, blob: string, timeoutMs?: number) =>
+    request<{ updatedAt?: unknown }>(`/api/secrets/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify({ blob }),
+      ...timed(timeoutMs),
+    }),
+
+  deleteSecret: (name: string, timeoutMs?: number) =>
+    request<{ deleted?: unknown }>(`/api/secrets/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+      ...timed(timeoutMs),
     }),
 
   kdfAttributes: (email: string) =>

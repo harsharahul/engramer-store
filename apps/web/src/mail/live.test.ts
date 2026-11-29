@@ -977,11 +977,17 @@ describe("connectMailbox", () => {
     const native = fakeNative();
     const kept: Mailbox[] = [];
     const mailbox = draft();
-    const said = await connectMailbox({ native, keep: (connected) => void kept.push(connected) }, mailbox, SECRET);
+    const said = await connectMailbox(
+      { native, keep: (connected) => void kept.push(connected), share: async (box) => void native.calls.push(`share ${box.id}`) },
+      mailbox,
+      SECRET,
+    );
     expect(said).toEqual({ ok: true, mailbox });
+    // The account takes the password after the login is checked, and before the record.
     expect(native.calls).toEqual([
       `secretStore ${mailbox.id} imap.example.com`,
       `open ${mailbox.id} sam`,
+      `share ${mailbox.id}`,
       `watch ${mailbox.id}`,
     ]);
     expect(kept).toEqual([mailbox]);
@@ -994,7 +1000,11 @@ describe("connectMailbox", () => {
     const native = fakeNative(() => new NativeMailError("app-password", "the mail server asks for an app password"));
     const kept: Mailbox[] = [];
     const mailbox = draft();
-    const said = await connectMailbox({ native, keep: (connected) => void kept.push(connected) }, mailbox, SECRET);
+    const said = await connectMailbox(
+      { native, keep: (connected) => void kept.push(connected), share: async (box) => void native.calls.push(`share ${box.id}`) },
+      mailbox,
+      SECRET,
+    );
     expect(said).toEqual({ ok: false, state: { kind: "refused", reason: "app-password" } });
     expect(kept).toEqual([]);
     expect(native.kept.size).toBe(0);
@@ -1009,7 +1019,11 @@ describe("connectMailbox", () => {
     const kept: Mailbox[] = [];
     const mailbox = icloudPreset("sam@example.com", NOW);
     expect(mailbox.user).toBe("sam");
-    const said = await connectMailbox({ native, keep: (connected) => void kept.push(connected) }, mailbox, SECRET);
+    const said = await connectMailbox(
+      { native, keep: (connected) => void kept.push(connected), share: async (box) => void native.calls.push(`share ${box.id}`) },
+      mailbox,
+      SECRET,
+    );
     expect(said.ok).toBe(true);
     expect(kept[0]!.user).toBe("sam@example.com");
     expect(native.calls.filter((call) => call.startsWith("open"))).toEqual([
@@ -1018,7 +1032,11 @@ describe("connectMailbox", () => {
     ]);
     // A refusal of both is a refusal, after two tries and no third.
     const both = fakeNative(() => new NativeMailError("login", "the mail server refused the user or the password"));
-    const refused = await connectMailbox({ native: both, keep: () => {} }, icloudPreset("sam@example.com", NOW), SECRET);
+    const refused = await connectMailbox(
+      { native: both, keep: () => {}, share: async () => {} },
+      icloudPreset("sam@example.com", NOW),
+      SECRET,
+    );
     expect(refused).toEqual({ ok: false, state: { kind: "refused", reason: "login" } });
     expect(both.calls.filter((call) => call.startsWith("open")).length).toBe(2);
   });
@@ -1083,6 +1101,44 @@ describe("shellTransport", () => {
     });
     await expect(transport.open()).rejects.toMatchObject({ code: "closed" });
     await expect(transport.listNew(0, 10)).rejects.toMatchObject({ code: "closed" });
+  });
+
+  it("opens once more after a recovery, and only once", async () => {
+    const mailbox = imapPreset("sam@example.com", "imap.example.com", 993, "sam", NOW);
+    const asked: string[] = [];
+    let opened = 0;
+    let refusal: NativeMailError = new NativeMailError("no-secret", "this device keeps no password for the mailbox");
+    const transport = shellTransport({
+      mailbox: () => mailbox,
+      now: () => NOW,
+      async recover(held, code) {
+        asked.push(`${held.id} ${code}`);
+        return true;
+      },
+      shell: {
+        async open() {
+          opened++;
+          throw refusal;
+        },
+        watch: async () => {},
+        listNew: async () => [],
+        listOlder: async () => [],
+        fetch: async () => new Uint8Array(),
+        close: async () => {},
+      },
+    });
+    // A recovery that does not help ends with the shell's own answer.
+    await expect(transport.open()).rejects.toMatchObject({ code: "no-secret" });
+    expect(opened).toBe(2);
+    expect(asked).toEqual([`${mailbox.id} no-secret`]);
+    refusal = new NativeMailError("login", "the mail server refused the user or the password");
+    await expect(transport.open()).rejects.toMatchObject({ code: "login" });
+    expect(opened).toBe(4);
+    // A server that cannot be reached is no matter of the password.
+    refusal = new NativeMailError("unreachable", "the mail server could not be reached");
+    await expect(transport.open()).rejects.toMatchObject({ code: "unreachable" });
+    expect(opened).toBe(5);
+    expect(asked).toEqual([`${mailbox.id} no-secret`, `${mailbox.id} login`]);
   });
 });
 
