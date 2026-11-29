@@ -355,8 +355,8 @@ export function TimelineHero(props: {
                 <Amounts sums={everyday.month.due} />
               </div>
               <div className="tln-faint">
-                Read from {count(everyday.month.receipts, "receipt")} and{" "}
-                {count(everyday.month.bills, "bill")} · never converted
+                Read from {count(everyday.month.receipts, "bill")} paid and {count(everyday.month.bills, "bill")} due
+                {everyday.month.asking > 0 ? `, ${everyday.month.asking} more not confirmed yet` : ""} · never converted
               </div>
             </Card>
 

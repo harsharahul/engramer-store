@@ -22,7 +22,8 @@ export interface Everyday {
   week: AgendaRow[];
   needsYes?: AgendaRow;
   onThisDay?: { year: number; yearsAgo: number; title: string; fileIds: string[] };
-  month: { name: string; paid: Money[]; due: Money[]; receipts: number; bills: number };
+  /** `receipts`: bills paid (BILL rows); `bills`: bills due and confirmed (DUE rows); `asking`: due bills still waiting for a yes. */
+  month: { name: string; paid: Money[]; due: Money[]; receipts: number; bills: number; asking: number };
   nextTrip?: { title: string; days: number };
 }
 
@@ -64,9 +65,12 @@ export function everydayOf(rows: readonly AgendaRow[], trips: readonly Trip[], n
   const weekEnd = daysAfter(today, WEEK_DAYS);
   const askEnd = daysAfter(today, ASK_AHEAD_DAYS);
   const month = today.slice(0, 7);
+  // Paid: the rows the Timeline tags BILL. Due: the rows it tags DUE, with an amount.
   const paid = rows.filter((row) => row.kind === "bill" && row.amount && row.day.startsWith(month) && row.day <= today);
-  // A date nobody said yes to is not counted yet, here as everywhere.
-  const due = rows.filter((row) => row.kind === "due" && !row.ask && row.amount && row.day.startsWith(month) && !row.past);
+  const dueAhead = rows.filter((row) => row.kind === "due" && row.amount && row.day.startsWith(month) && !row.past);
+  // A date nobody said yes to is not counted yet, here as everywhere; it is named, so the card
+  // never says fewer bills than the Timeline shows.
+  const due = dueAhead.filter((row) => !row.ask);
 
   const memory = rows
     .filter((row) => row.kind === "photos" && row.day.slice(5) === today.slice(5) && row.day < today)
@@ -104,6 +108,7 @@ export function everydayOf(rows: readonly AgendaRow[], trips: readonly Trip[], n
       due: sum(due),
       receipts: paid.length,
       bills: due.length,
+      asking: dueAhead.length - due.length,
     },
     ...(next ? { nextTrip: { title: next.title, days: dayNumber(next.start!) - dayNumber(today) } } : {}),
   };
