@@ -1865,3 +1865,34 @@ describe("search index warm-up", () => {
     expect(["w0", "w1", "w3", "w4"].every((id) => after.get(id)?.text === `words of ${id}`)).toBe(true);
   });
 });
+
+describe("the bell's slot and the storage figures after mail", () => {
+  beforeAll(async () => {
+    await ready();
+  });
+  const session = () => ({
+    email: "slot@example.com",
+    token: "t",
+    masterKey: generateKey(),
+    privateKey: new Uint8Array(32),
+    publicKey: "",
+  });
+
+  it("a counted line ends only its own kind's job: another job keeps the slot", () => {
+    const reading = { kind: "processing" as const, title: "Reading dates", done: 1, total: 9, failed: 0, startedAt: 1 };
+    useStore.setState({ session: session(), activity: { job: reading, log: [] } });
+    useStore.getState().finishCountedActivity("fetching-mail", { done: 2, failed: 0 }, (counts) => `Fetched ${counts.done}`);
+    expect(useStore.getState().activity.job).toEqual(reading);
+    expect(useStore.getState().activity.log[0]?.title).toBe("Fetched 2");
+    useStore.setState({ activity: { job: { ...reading, kind: "fetching-mail" }, log: [] } });
+    useStore.getState().finishCountedActivity("fetching-mail", { done: 1, failed: 0 }, (counts) => `Fetched ${counts.done}`);
+    expect(useStore.getState().activity.job).toBeNull();
+  });
+
+  it("an import of mail reads the storage figures again when it ends", async () => {
+    const refreshUsage = vi.fn(async () => {});
+    useStore.setState({ session: session(), refreshUsage, activity: { job: null, log: [] } });
+    await useStore.getState().importMail([]);
+    expect(refreshUsage).toHaveBeenCalled();
+  });
+});
