@@ -114,16 +114,21 @@ function rig() {
     stamp: 100,
     failRead: undefined as Error | undefined,
     failWrite: undefined as Error | undefined,
+    failRemove: undefined as Error | undefined,
+    /** Holds a read until it opens. */
+    readGate: undefined as Promise<void> | undefined,
     /** What was true when the password went to the account. */
     atWrite: undefined as { record: string | undefined; opened: boolean; kept: boolean } | undefined,
   };
   const secrets = {
     async read(mailbox: Mailbox) {
       account.calls.push(`read ${mailbox.id}`);
+      // The answer is what the server held when it was asked.
+      const item = account.items.get(mailbox.id);
+      await account.readGate;
       if (account.failRead) {
         throw account.failRead;
       }
-      const item = account.items.get(mailbox.id);
       return item ? { ...item } : undefined;
     },
     async write(mailbox: Mailbox, secret: string) {
@@ -142,6 +147,9 @@ function rig() {
     },
     async remove(id: string) {
       account.calls.push(`remove ${id}`);
+      if (account.failRemove) {
+        throw account.failRemove;
+      }
       account.items.delete(id);
     },
     async ids() {
@@ -688,6 +696,112 @@ describe("wireMail", () => {
     await t.wiring.recordChanged();
     expect(t.account.calls.filter((call) => call.startsWith("remove"))).toEqual([]);
     expect(t.account.items.get(mailbox.id)?.secret).toBe(SECRET);
+  });
+
+  /** Eight mailboxes that ended, with ids that sort above any id starting with 0: the record's list is full. */
+  const endedFull = () => {
+    for (let i = 1; i <= 8; i++) {
+      connectMail(ACCOUNT, { ...draft(), id: `f00000000000000${i}` }, NOW - 100 + i);
+    }
+    disconnectMail(ACCOUNT, NOW - 50);
+    expect(loadMail(ACCOUNT)?.ended).toHaveLength(8);
+  };
+
+  it("disconnect deletes the password even where the record's list of ended mailboxes cannot keep its id", async () => {
+    const t = rig();
+    endedFull();
+    const mailbox = { ...draft(), id: "0123456789abcdef" };
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    await t.wiring.disconnect();
+    // The list kept the eight that sort highest; this id is not among them.
+    expect(loadMail(ACCOUNT)?.ended).not.toContain(mailbox.id);
+    expect(t.account.items.has(mailbox.id)).toBe(false);
+  });
+
+  it("a delete that fails while disconnecting is done by the next sweep, also after the app opens again", async () => {
+    const t = rig();
+    endedFull();
+    const mailbox = { ...draft(), id: "0123456789abcdef" };
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    t.account.failRemove = new TypeError("Load failed");
+    await t.wiring.disconnect();
+    expect(t.account.items.has(mailbox.id)).toBe(true);
+    // The app opens again, with the server back.
+    const again = rig();
+    again.account.items = t.account.items;
+    again.wiring.ready();
+    await again.wiring.settled();
+    expect(again.account.calls).toContain(`remove ${mailbox.id}`);
+    expect(again.account.items.has(mailbox.id)).toBe(false);
+    // Done once, it is not asked again.
+    const removes = again.account.calls.filter((call) => call === `remove ${mailbox.id}`).length;
+    again.wiring.online();
+    await again.wiring.settled();
+    expect(again.account.calls.filter((call) => call === `remove ${mailbox.id}`).length).toBe(removes);
+  });
+
+  it("a mailbox that another device's connect replaced takes its password off the account", async () => {
+    const t = rig();
+    const mine = draft();
+    await t.wiring.connect(mine, SECRET);
+    await t.wiring.settled();
+    // Two devices connected at once; the other's mailbox won, and mine is not named as ended.
+    const theirs = draft();
+    t.account.items.set(theirs.id, { secret: "theirs", updatedAt: 500 });
+    localStorage.setItem(`engram-mail:${ACCOUNT}`, JSON.stringify({ v: 1, changedAt: NOW + 5, mailbox: theirs, ended: [] }));
+    await t.wiring.recordChanged();
+    await t.wiring.settled();
+    expect(t.account.calls).toContain(`remove ${mine.id}`);
+    expect(t.account.items.has(mine.id)).toBe(false);
+    expect(t.account.items.get(theirs.id)?.secret).toBe("theirs");
+  });
+
+  it("a refused login whose account read fails asks, and logs in no more by itself", async () => {
+    const t = rig();
+    const mailbox = draft();
+    await t.wiring.connect(mailbox, SECRET);
+    await t.wiring.settled();
+    const noted = cachedStamp(ACCOUNT, mailbox.id);
+    t.shell.open = async (held) => {
+      t.shell.calls.push(`open ${held.id}`);
+      throw new NativeMailError("login", "the mail server refused the user or the password");
+    };
+    await signOut(t);
+    t.shell.kept.set(mailbox.id, SECRET);
+    noteCached(ACCOUNT, mailbox.id, noted);
+    t.account.failRead = new TypeError("Load failed");
+    const before = opens(t);
+    await signIn(t, mailbox);
+    expect(t.state.told.at(-1)).toEqual({ kind: "refused", reason: "login" });
+    for (let minute = 0; minute < 40; minute++) {
+      t.wiring.tick(mailbox.id);
+      t.wiring.pageTick();
+    }
+    await t.wiring.settled();
+    // One login with the copy that was refused, and no other.
+    expect(opens(t) - before).toBe(1);
+  });
+
+  it("a password read back after the mailbox ended is not kept", async () => {
+    const t = rig();
+    const mailbox = draft();
+    t.account.items.set(mailbox.id, { secret: SECRET, updatedAt: 5 });
+    let open: () => void = () => {};
+    t.account.readGate = new Promise<void>((resolve) => (open = resolve));
+    connectMail(ACCOUNT, mailbox, NOW);
+    const session = t.wiring.recordChanged();
+    // While the account's password is on its way, another device disconnects.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(t.account.calls).toContain(`read ${mailbox.id}`);
+    disconnectMail(ACCOUNT, NOW + 1);
+    await t.wiring.recordChanged();
+    open();
+    await session;
+    await t.wiring.settled();
+    expect(t.shell.kept.has(mailbox.id)).toBe(false);
+    expect(t.shell.calls.filter((call) => call.startsWith("secretStore"))).toEqual([]);
   });
 
   it("the sweep deletes what has ended and nothing else", async () => {

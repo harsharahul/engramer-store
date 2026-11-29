@@ -30,7 +30,14 @@ import {
 } from "./live";
 import type { MailIngest } from "./importer";
 import { OldServer } from "./lease";
-import { cachedStamp, noteCached, type AccountSecrets } from "./secret";
+import {
+  cachedStamp,
+  dropPendingRemoval,
+  noteCached,
+  notePendingRemoval,
+  pendingRemovals,
+  type AccountSecrets,
+} from "./secret";
 import {
   connectMail,
   disconnectMail,
@@ -132,8 +139,11 @@ export function wireMail(ports: WirePorts): MailWiring {
   /**
    * Puts the account's password in the shell's keeping, where it may help:
    * any one when the shell has none, and only a newer one than the copy it
-   * tried when the mail server refused that copy. A server that cannot say
-   * ends the session as "waiting", never as "type the password".
+   * tried when the mail server refused that copy. Where the server cannot
+   * say, a missing password waits ("waiting", tried again by itself), and a
+   * refused one stays refused: the copy the mail server refused is never
+   * tried again by itself. A password that arrives after the mailbox ended
+   * here, or after a sign-out, is not kept.
    */
   const recover = async (mailbox: Mailbox, code: PasswordTrouble): Promise<boolean> => {
     const account = ports.account();
@@ -144,10 +154,13 @@ export function wireMail(ports: WirePorts): MailWiring {
     try {
       item = await ports.secrets.read(mailbox);
     } catch (caught) {
-      if (caught instanceof OldServer) {
+      if (caught instanceof OldServer || code !== "no-secret") {
         return false;
       }
       throw new Error("the account's password could not be read");
+    }
+    if (ports.account() !== account || held()?.id !== mailbox.id) {
+      return false;
     }
     if (!item || (code !== "no-secret" && item.updatedAt <= cachedStamp(account, mailbox.id))) {
       return false;
@@ -159,17 +172,44 @@ export function wireMail(ports: WirePorts): MailWiring {
 
   const transport = shellTransport({ shell, mailbox: held, now: ports.now, recover });
 
-  /** Takes the passwords of mailboxes that have ended off the account. */
+  /** Mailboxes this device disconnected itself: their end is certain, whatever the record's list keeps. */
+  const endedHere = new Set<string>();
+
+  /** Takes a mailbox's password off the account; one that cannot go now waits for the next sweep. */
+  const takeOff = async (account: string, id: string): Promise<void> => {
+    try {
+      await ports.secrets.remove(id);
+      dropPendingRemoval(account, id);
+    } catch {
+      notePendingRemoval(account, id);
+    }
+  };
+
+  /**
+   * Takes the passwords of mailboxes that have ended off the account: the
+   * ones this device could not take off before, and the ones the record
+   * names as ended.
+   */
   let sweeping: Promise<void> | undefined;
   const sweep = (): void => {
     const account = ports.account();
-    const ended = account ? (loadMail(account)?.ended ?? []) : [];
-    if (sweeping || ended.length === 0) {
+    if (!account || sweeping) {
+      return;
+    }
+    const ended = loadMail(account)?.ended ?? [];
+    const pending = pendingRemovals(account);
+    if (ended.length === 0 && pending.length === 0) {
       return;
     }
     sweeping = (async () => {
-      const ids = await ports.secrets.ids();
-      await Promise.all(ids.filter((id) => ended.includes(id)).map((id) => ports.secrets.remove(id)));
+      for (const id of pending) {
+        await ports.secrets.remove(id);
+        dropPendingRemoval(account, id);
+      }
+      if (ended.length > 0) {
+        const ids = await ports.secrets.ids();
+        await Promise.all(ids.filter((id) => ended.includes(id)).map((id) => ports.secrets.remove(id)));
+      }
     })()
       .catch(() => {
         // The next sweep tries again.
@@ -240,11 +280,16 @@ export function wireMail(ports: WirePorts): MailWiring {
     known = now;
     if (before) {
       // Disconnected, here or on another device, or another mailbox took
-      // its place. Only an end the record names takes the password off the
-      // account: a record this build cannot read is no end.
+      // its place. Only a certain end takes the password off the account:
+      // this device disconnected it, the record names it as ended, or the
+      // record holds another mailbox now. A record this build cannot read
+      // is no end.
       const account = ports.account();
-      const ended = account !== undefined && (loadMail(account)?.ended ?? []).includes(before);
-      const removed = ended ? ports.secrets.remove(before).catch(() => {}) : Promise.resolve();
+      const over =
+        endedHere.delete(before) ||
+        (account !== undefined && (loadMail(account)?.ended ?? []).includes(before)) ||
+        (now !== undefined && now !== before);
+      const removed = account !== undefined && over ? takeOff(account, before) : Promise.resolve();
       if (ports.available()) {
         await endHere(before);
       } else {
@@ -352,9 +397,11 @@ export function wireMail(ports: WirePorts): MailWiring {
     },
     async disconnect() {
       const account = ports.account();
-      if (!account || !held()) {
+      const mine = held();
+      if (!account || !mine) {
         return;
       }
+      endedHere.add(mine.id);
       disconnectMail(account, ports.now());
       await recordChanged();
     },

@@ -145,9 +145,53 @@ export function cachedStamp(account: string, id: string): number {
   }
 }
 
+function goneKey(account: string): string {
+  return `engram-mail-secret-gone:${account}`;
+}
+
+/** The mailboxes whose passwords this device still has to take off the account: ids only. */
+export function pendingRemovals(account: string): string[] {
+  try {
+    const raw = localStorage.getItem(goneKey(account));
+    const ids = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string" && /^[0-9a-f]{16}$/.test(id)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeRemovals(account: string, ids: string[]): void {
+  try {
+    if (ids.length === 0) {
+      localStorage.removeItem(goneKey(account));
+    } else {
+      localStorage.setItem(goneKey(account), JSON.stringify(ids));
+    }
+  } catch {
+    // Best-effort: the record's list of ended mailboxes is the other way back.
+  }
+}
+
+export function notePendingRemoval(account: string, id: string): void {
+  const ids = pendingRemovals(account);
+  if (!ids.includes(id)) {
+    // A handful at most: one mailbox per account, each ended once.
+    writeRemovals(account, [...ids, id].slice(-16));
+  }
+}
+
+export function dropPendingRemoval(account: string, id: string): void {
+  const ids = pendingRemovals(account);
+  if (ids.includes(id)) {
+    writeRemovals(account, ids.filter((other) => other !== id));
+  }
+}
+
+/** Drops what the device noted about the account's passwords: at sign-out, with the mailbox record. */
 export function clearCached(account: string): void {
   try {
     localStorage.removeItem(noteKey(account));
+    localStorage.removeItem(goneKey(account));
   } catch {
     // Best-effort, as above.
   }

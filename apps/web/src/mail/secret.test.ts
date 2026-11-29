@@ -2,7 +2,16 @@ import { generateKey, ready, secretBoxSeal, utf8Encode } from "@engramer/crypto"
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { OldServer } from "./lease";
 import { clearMail, gmailPreset, imapPreset } from "./mailbox";
-import { accountSecrets, cachedStamp, noteCached, openMailSecret, sealMailSecret, secretName } from "./secret";
+import {
+  accountSecrets,
+  cachedStamp,
+  noteCached,
+  notePendingRemoval,
+  openMailSecret,
+  pendingRemovals,
+  sealMailSecret,
+  secretName,
+} from "./secret";
 
 const NOW = Date.UTC(2027, 0, 20, 9);
 const SECRET = "abcd efgh ijkl mnop";
@@ -148,7 +157,11 @@ describe("the sealed mail password", () => {
     expect(cachedStamp(account, mailbox.id)).toBe(1234);
     expect(cachedStamp(account, "0123456789abcdef")).toBe(0);
     expect(cachedStamp("someone@example.com", mailbox.id)).toBe(0);
+    notePendingRemoval(account, mailbox.id);
+    notePendingRemoval(account, mailbox.id);
+    expect(pendingRemovals(account)).toEqual([mailbox.id]);
     clearMail(account);
     expect(cachedStamp(account, mailbox.id)).toBe(0);
+    expect(pendingRemovals(account)).toEqual([]);
   });
 });
